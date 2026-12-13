@@ -1,0 +1,50 @@
+outputs/*
+runs/*
+params/*
+.vscode
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Packaging/build
+build/
+dist/
+*.egg-info/
+*.egg
+*.tar.gz
+*.zip
+*.npz
+pip-wheel-metadata/
+
+# C/C++/CUDA artifacts
+*.o
+*.a
+*.h
+*.cu
+*.cu*
+*.cpp
+*.so
+*.so.*
+*.out
+*.json
+
+# Submission annotations
+!annotations/
+!annotations/**/*.json
+
+# Local ops extension outputs
+models/ops/build/
+models/ops/dist/
+models/ops/*.egg-info
+models/ops/*.so
+
+# Logs and runs
+logs/*
+*.log
+checkpoints/*
+data/*
+wandb/*
+.idea/
+.DS_Store
+*.pth
+*.pt

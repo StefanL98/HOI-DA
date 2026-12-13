@@ -1,0 +1,9 @@
+opencv-python==4.11.0.86
+transformers==4.37.2
+scipy
+Pillow
+timm
+Cython
+matplotlib
+pycocotools
+panopticapi @ git+https://github.com/cocodataset/panopticapi.git@7bb4655548f98f3fedc07bf37e9040a992b054b0
