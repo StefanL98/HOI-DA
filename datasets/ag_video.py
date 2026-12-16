@@ -6,37 +6,25 @@ from pathlib import Path
 from PIL import Image, UnidentifiedImageError
 import json
 import random
-import copy
 import time
 import numpy as np
 
 import torch
-import torch.utils.data
-from torch.nn.utils.rnn import pad_sequence
-import torchvision
 
 import datasets.transforms_video as T
-import datasets.transforms as Tf
+from .vidhoi_video import make_vcoco_transforms
 
 
 class AG(torch.utils.data.Dataset):
-    def __init__(
-        self,
-        img_set,
-        img_folder,
-        anno_file,
-        transforms,
-        train_ratio,
-        num_queries,
-    ):
+    def __init__(self, img_set, img_folder, anno_file, transforms, train_ratio, num_queries):
         self.img_set = img_set
         self.img_folder = img_folder
         with open(anno_file, "r") as f:
-            self.annotations = json.load(f)
+            annotations = json.load(f)
+        self.annotations = annotations[:int(len(annotations) * train_ratio)]
         self._transforms = transforms
         self.num_queries = num_queries
-        self.train_ratio = train_ratio
-
+        print(f"{self.img_set} set: totally {len(self.annotations)} items, sample_mode: frame")
         self.object_text = [
                     'person',
                     'bag',
@@ -103,114 +91,72 @@ class AG(torch.utils.data.Dataset):
                     'wiping',
                     'writing on'
                 ]
-        self._valid_verb_ids=range(len(self.verb_text))
-
-        self.annotations = self.annotations[: int(len(self.annotations) * self.train_ratio)]
-        print(f"{self.img_set} set: totally {len(self.annotations)} items, sample_mode: frame")
+        self._valid_verb_ids = range(len(self.verb_text))
 
     def __len__(self):
         return len(self.annotations)
 
     def __getitem__(self, idx):
         img_anno = self.annotations[idx]
-        img = open_with_retries(self.img_folder / img_anno["file_name"])
-        w, h = img.size
+        img = open_with_retries(self.img_folder / img_anno['file_name'])
+        width, height = img.size
+        objects = img_anno['annotations']
+        if self.img_set == 'train':
+            objects = objects[:self.num_queries]
+        boxes = torch.as_tensor([obj['bbox'] for obj in objects], dtype=torch.float32).reshape(-1, 4)
+        labels = torch.as_tensor([obj['category_id'] for obj in objects], dtype=torch.int64)
+        size = torch.tensor([height, width])
+        target = {'orig_size': size, 'size': size.clone(), 'boxes': boxes, 'labels': labels}
 
-        if self.img_set == "train" and len(img_anno["annotations"]) > self.num_queries:
-            img_anno["annotations"] = img_anno["annotations"][: self.num_queries]
-
-        boxes = [obj["bbox"] for obj in img_anno["annotations"]]
-        classes = [obj["category_id"] for obj in img_anno["annotations"]]
-
-        target = {}
-        target["orig_size"] = torch.as_tensor([int(h), int(w)])
-        target["size"] = torch.as_tensor([int(h), int(w)])
-        if self.img_set == "train":
-            # guard against no boxes via resizing: when no boxes, also return tensor(0,4)
-            boxes = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4)
-            classes = torch.as_tensor(classes, dtype=torch.int64)
-            boxes[:, 0::2].clamp_(min=0, max=w)
-            boxes[:, 1::2].clamp_(min=0, max=h)
-            keep = (boxes[:, 3] > boxes[:, 1]) & (boxes[:, 2] > boxes[:, 0])
-            boxes = boxes[keep]
-            classes = classes[keep]
-
-            target["boxes"] = boxes
-            target["labels"] = classes
-            target["iscrowd"] = torch.tensor([0 for _ in range(boxes.shape[0])])
-            target["area"] = (boxes[:, 2] - boxes[:, 0]) * (boxes[:, 3] - boxes[:, 1])
-            target['obj_classes'] = self.object_text
-            target['verb_classes'] = self.verb_text
-
-            if self._transforms is not None:
-                img, target = self._transforms(img, target)
-            """
-            kept_box_indices = [label[0] for label in target['labels']]
-
-            target['labels'] = target['labels'][:, 1]
-            """
-            obj_labels, verb_labels, sub_boxes, obj_boxes = [], [], [], []
-            sub_obj_pairs = []
-            for i,hoi in enumerate(img_anno["hoi_annotation"]):
-                sub_id = hoi["subject_id"]
-                obj_id = hoi["object_id"]
-                if sub_id > len(target["labels"])-1 or obj_id > len(target["labels"])-1:
-                    continue
-
-                sub_obj_pair = (sub_id, obj_id)
-                if sub_obj_pair in sub_obj_pairs:
-                    verb_labels[sub_obj_pairs.index(sub_obj_pair)][
-                        self._valid_verb_ids.index(hoi["category_id"])
-                    ] = 1
-                else:
-                    sub_obj_pairs.append(sub_obj_pair)
-                    obj_labels.append(target["labels"][obj_id])
-                    verb_label = [0 for _ in range(len(self._valid_verb_ids))]
-                    verb_label[self._valid_verb_ids.index(hoi["category_id"])] = 1
-                    verb_labels.append(verb_label)
-                    sub_boxes.append(target["boxes"][sub_id])
-                    obj_boxes.append(target["boxes"][obj_id])
-
-            if len(sub_obj_pairs) == 0:
-                target["obj_labels"] = torch.zeros((0,), dtype=torch.int64)
-                target["sub_labels"] = torch.zeros((0,), dtype=torch.int64)
-                target["verb_labels"] = torch.zeros(
-                    (0, len(self._valid_verb_ids)), dtype=torch.float32
-                )
-                target["sub_boxes"] = torch.zeros((0, 4), dtype=torch.float32)
-                target["obj_boxes"] = torch.zeros((0, 4), dtype=torch.float32)
-            else:
-                target["obj_labels"] = torch.stack(obj_labels)
-                target['sub_labels'] = torch.zeros((len(obj_labels),), dtype=torch.int64)
-                target["verb_labels"] = torch.as_tensor(
-                    verb_labels, dtype=torch.float32
-                )
-                target["sub_boxes"] = torch.stack(sub_boxes)
-                target["obj_boxes"] = torch.stack(obj_boxes)
-        else:
-            target["boxes"] = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4)
-            target["labels"] = torch.tensor(classes, dtype=torch.int64)
-            target["id"] = idx
-            #target["img_id"] = int(img_anno["file_name"].rstrip(".jpg").split("/")[2])
-
+        if self.img_set != 'train':
             if self._transforms is not None:
                 img, _ = self._transforms(img, None)
+            target['id'] = idx
+            target['hois'] = torch.as_tensor([
+                (hoi['subject_id'], hoi['object_id'], hoi['category_id'])
+                for hoi in img_anno['hoi_annotation']
+            ], dtype=torch.int64).reshape(-1, 3)
+            return img, target
 
-            hois = []
-            for hoi in img_anno["hoi_annotation"]:
-                hois.append(
-                    (
-                        hoi["subject_id"],
-                        hoi["object_id"],
-                        hoi["category_id"],
-                    )
-                )
-            target["hois"] = torch.as_tensor(hois, dtype=torch.int64)
+        boxes[:, 0::2].clamp_(min=0, max=width)
+        boxes[:, 1::2].clamp_(min=0, max=height)
+        sizes = boxes[:, 2:] - boxes[:, :2]
+        keep = (sizes > 0).all(dim=1)
+        # Cropping can drop boxes, so keep each box's index in the original annotation alongside its class label.
+        target['labels'] = torch.stack((torch.arange(len(objects)), labels), dim=1)[keep]
+        target['boxes'] = boxes[keep]
+        target['iscrowd'] = torch.zeros(len(target['boxes']), dtype=torch.int64)
+        target['area'] = sizes[keep].prod(dim=1)
+        target['obj_classes'] = self.object_text
+        target['verb_classes'] = self.verb_text
+        if self._transforms is not None:
+            img, target = self._transforms(img, target)
 
+        original_ids, labels = target['labels'].unbind(dim=1)
+        target['labels'] = labels
+        box_indices = {original_id: index for index, original_id in enumerate(original_ids.tolist())}
+        verb_count = len(self._valid_verb_ids)
+        pair_verbs = {}
+        for hoi in img_anno['hoi_annotation']:
+            subject = box_indices.get(hoi['subject_id'])
+            obj = box_indices.get(hoi['object_id'])
+            if subject is None or obj is None:
+                continue
+            pair = (subject, obj)
+            if pair not in pair_verbs:
+                pair_verbs[pair] = torch.zeros(verb_count, dtype=torch.float32)
+            pair_verbs[pair][self._valid_verb_ids.index(hoi['category_id'])] = 1
+
+        pairs = torch.as_tensor(list(pair_verbs), dtype=torch.int64).reshape(-1, 2)
+        subjects, objects = pairs.unbind(dim=1)
+        target['obj_labels'] = labels[objects]
+        target['sub_labels'] = labels[subjects]
+        target['verb_labels'] = (
+            torch.stack(list(pair_verbs.values())) if pair_verbs else torch.zeros((0, verb_count))
+        )
+        target['sub_boxes'] = target['boxes'][subjects]
+        target['obj_boxes'] = target['boxes'][objects]
         return img, target
-
-    def load_correct_mat(self, path):
-        self.correct_mat = np.load(path)
 
 
 class AG_Clip():
@@ -312,7 +258,17 @@ class AG_Clip():
                     'wiping',
                     'writing on'
                 ]
-        self._valid_verb_ids=range(len(self.verb_text))
+        self.verb_prompt = {
+            verb: f"a person is {verb} {'someone or something' if index < 9 else 'something'}"
+            for index, verb in enumerate(self.verb_text)
+        }
+        self.verb_prompt.update({
+            "unsure": "it is unclear whether a person is looking at someone or something",
+            "other relationship": "a person has an unspecified interaction with something",
+            "have it on the back": "a person has something on the back of their body",
+        })
+
+        self._valid_verb_ids = range(len(self.verb_text))
 
         if self.img_set == "train":  # train set
             metadata=metadata['train']     # 1 for train, 0 for val
@@ -350,7 +306,7 @@ class AG_Clip():
             self.output_list = self.output_list[: int(len(self.output_list) * self.train_ratio)]
         
         else:  # val set
-            metadata=metadata['val']
+            metadata=metadata['test']
             self.output_list, self.output_start_list, self.output_end_list, self.track_obj_list = [], [], [], []
             for meta in metadata:
                 if meta["video_length"] >= self.min_length:
@@ -621,7 +577,7 @@ class AG_Clip():
         for obj in frame_ann["annotations"]:
             boxes.append(obj["bbox"])
             classes.append(obj["category_id"])
-            tracks.append(obj["id"])
+            tracks.append(obj["category_id"])
         
         boxes = torch.as_tensor(boxes, dtype=torch.float32).reshape(-1, 4)   # guard against no boxes via resizing: when no boxes, also return tensor(0,4)
         assert (boxes[:, 3] > boxes[:, 1]).all() & (boxes[:, 2] > boxes[:, 0]).all(), f"Invalid boxes in frame {frame_ann['file_name']}"
@@ -772,44 +728,6 @@ def video_transforms(image_set):
 
 
 # Add color jitter to coco transforms
-def make_vcoco_transforms(image_set):
-    normalize = Tf.Compose(
-        [Tf.ToTensor(), Tf.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])]
-    )
-
-    scales = [480, 512, 544, 576, 608, 640, 672, 704, 736, 768, 800]
-
-    if image_set == "train":
-        return Tf.Compose(
-            [
-                Tf.RandomHorizontalFlip(p=0.5),
-                Tf.ColorJitter(0.4, 0.4, 0.4),
-                Tf.RandomSelect(
-                    Tf.RandomResize(scales, max_size=1333),
-                    Tf.Compose(
-                        [
-                            Tf.RandomResize([400, 500, 600]),
-                            Tf.RandomSizeCrop(384, 600),
-                            Tf.RandomResize(scales, max_size=1333),
-                        ]
-                    ),
-                ),
-                normalize,
-            ]
-        )
-
-    if image_set == "val":
-        return Tf.Compose(
-            [
-                Tf.RandomResize([800], max_size=1333),
-                normalize,
-            ]
-        )
-
-    raise ValueError(f"unknown {image_set}")
-
-
-
 def load_vidhoi_text(file_path) -> list:
     text_names = []
     for line in open(file_path,'r'):
@@ -828,34 +746,33 @@ def build(image_set, args):
         ),
         "val": (
             root / "images",
-            root / "AG_annotation" / "val_frame_hoia.json",
+            root / "AG_annotation" / "test_frame_hoia.json",
         ),
     }
     img_folder, anno_file = PATHS[image_set]
-    if args.sample_mode == "frame":   #image based
-        dataset = AG(
+    if args.sample_mode == 'frame':
+        return AG(
             image_set,
             img_folder,
             anno_file,
             transforms=make_vcoco_transforms(image_set),
-            train_ratio=args.train_ratio,
+            train_ratio=args.train_ratio if image_set == 'train' else args.val_ratio,
             num_queries=args.num_queries,
         )
-    elif args.sample_mode in ["clip", "window"]:  #video based
-        meta_file = root / "AG_annotation" / "meta_data.json"
-        dataset = AG_Clip(
-            image_set,
-            img_folder,
-            anno_file,
-            meta_file,
-            transforms=make_vidhoi_transforms(image_set),
-            train_ratio=args.train_ratio,
-            val_ratio=args.val_ratio,
-            sample_mode=args.sample_mode,
-            min_length=args.min_length,
-            max_length=args.max_length,
-            min_future=args.min_future,
-            num_queries=args.num_queries,
-            anticipation=args.anticipation
-        )
+    meta_file = root / "AG_annotation" / "meta_data.json"
+    dataset = AG_Clip(
+        image_set,
+        img_folder,
+        anno_file,
+        meta_file,
+        transforms=make_vidhoi_transforms(image_set),
+        train_ratio=args.train_ratio,
+        val_ratio=args.val_ratio,
+        sample_mode=args.sample_mode,
+        min_length=args.min_length,
+        max_length=args.max_length,
+        min_future=args.min_future,
+        num_queries=args.num_queries,
+        anticipation=args.anticipation
+    )
     return dataset

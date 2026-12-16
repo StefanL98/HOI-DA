@@ -144,7 +144,7 @@ class TemporalMSDeformAttn(nn.Module):
             warnings.warn(
                 "You'd better set d_model in MSDeformAttn to make the dimension of each attention head a power of 2 "
                 "which is more efficient in our CUDA implementation.")
-        # CUDA kernel 计算时的分块大小（用于节省显存
+        # Chunk size used by the CUDA kernel (to save GPU memory)
         self.im2col_step = 64
         self.d_model = d_model
         #self.n_frames = n_frames
@@ -155,7 +155,7 @@ class TemporalMSDeformAttn(nn.Module):
         self.n_temporal_points = n_temporal_points
         self.dec_instance_aware_att = dec_instance_aware_att    
         
-        #当前帧采样偏移
+        # sampling offsets for the current frame
         self.sampling_offsets = nn.Linear(d_model, n_heads * n_levels * n_curr_points * 2)
         self.temporal_sampling_offsets = nn.Linear(d_model, n_heads * n_levels * t_window * n_temporal_points * 2)
         self.attention_weights = nn.Linear(d_model, n_heads * n_levels * n_curr_points)
@@ -215,14 +215,14 @@ class TemporalMSDeformAttn(nn.Module):
         value = self.value_proj(input_flatten)
         value = value.view(T, Bs, Len_in, self.n_heads, self.d_model // self.n_heads)  # [t, bs, num_query, num_heads, -1(32)]
         
-        #适应底层 CUDA Kernel (MSDeformAttn) 的接口，因为它通常把“不同层级”视为一维列表
+        # Match the interface of the CUDA kernel (MSDeformAttn), which treats the feature levels as a 1-D list
         temporal_sampling_offsets = self.temporal_sampling_offsets(query).view(T, Bs, Len_q, self.n_heads, self.t_window*self.n_levels, self.n_temporal_points, 2) # [T,Bs, num_query, num_heads, twindow*num_levels, num_temporal_points, 2]
         curr_frame_sampling_offsets = self.sampling_offsets(query).view(T, Bs, Len_q, self.n_heads, self.n_levels, self.n_curr_points, 2)                                                                       
         
-        #计算时间注意力权重
+        # compute the temporal attention weights
         temporal_attention_weights = self.temporal_attention_weights(query).view(T, Bs, 
             Len_q, self.n_heads, self.t_window * self.n_levels * self.n_temporal_points)
-        #当前帧注意力权重: 同样计算并展平
+        # attention weights for the current frame: computed and flattened the same way
         curr_frame_attention_weights = self.attention_weights(query).view(T, Bs, Len_q, self.n_heads, self.n_levels * self.n_curr_points)
 
         attention_weights = torch.cat([curr_frame_attention_weights, temporal_attention_weights], dim=-1)

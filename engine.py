@@ -28,9 +28,7 @@ import torch.nn.functional as F
 import torch.distributed as dist
 import util.misc as utils
 from util.optim import adjust_learning_rate
-from datasets.ag_eval import AGEvaluator
 from datasets.vidhoi_eval import VidHOIEvaluator
-from models.matcher import build_matcher
 
 def model_uses_text_inputs(model):
     if hasattr(model, "supports_text_inputs"):
@@ -46,7 +44,7 @@ def model_requires_encode_and_save(model):
     return hasattr(transformer, "text_encoder")
 
 
-def _move_targets_to_device(targets, device, include_sub_labels=False):
+def _move_targets_to_device(targets, device):
     enabled_keys = {
         'sub_boxes',
         'obj_boxes',
@@ -56,8 +54,6 @@ def _move_targets_to_device(targets, device, include_sub_labels=False):
         'valid_future',
         'verb_labels_future',
     }
-    if include_sub_labels:
-        enabled_keys.add('sub_labels')
     return [{k: v.to(device) if k in enabled_keys else v for k, v in t.items()} for t in targets]
 
 
@@ -70,14 +66,6 @@ def _get_text_inputs_for_targets(targets, dataset=None):
 
     missing_keys = sorted({k for k in ('obj_classes', 'verb_classes') if any(k not in t for t in targets)})
     raise KeyError(f"Missing text labels in targets: {missing_keys}")
-
-
-def exponential_inc_iterative_loss(loss_dict_reduced, weight_dict, model):
-    loss_dict_reduced_scaled = {k: v * weight_dict[k]
-                                for k, v in loss_dict_reduced.items() if k in weight_dict}
-    for k, v in loss_dict_reduced.items():
-        None
-    return loss_dict_reduced_scaled
 
 
 def log_none_grad_parameters(model, args=None, prefix=""):
@@ -107,19 +95,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     metric_logger.add_meter("lr_backbone", utils.SmoothedValue(window_size=1, fmt="{value:.6f}"))
     if len(optimizer.param_groups) == 3:
         metric_logger.add_meter("lr_text_encoder", utils.SmoothedValue(window_size=1, fmt="{value:.6f}"))
-    if hasattr(criterion, 'loss_labels'):
-        metric_logger.add_meter('class_error', utils.SmoothedValue(window_size=1, fmt='{value:.2f}'))
-    else:
-        metric_logger.add_meter('obj_class_error', utils.SmoothedValue(window_size=1, fmt='{value:.2f}'))
-        if args.subject_class:
-            metric_logger.add_meter('sub_class_error', utils.SmoothedValue(window_size=1, fmt='{value:.2f}'))
+    metric_logger.add_meter('obj_class_error', utils.SmoothedValue(window_size=1, fmt='{value:.2f}'))
     header = 'Epoch: [{}]'.format(epoch)
     num_training_steps = int(len(data_loader) * args.epochs)
-    '''
-    if args.gradient_strategy == "gradient_accumulation":
-        assert args.iterative_paradigm is not None
-        iterative_paradigm = [int(d) for d in args.iterative_paradigm.split(',')]
-    '''
     print_freq = 600
     m=model.module if isinstance(model, torch.nn.parallel.DistributedDataParallel) else model
     optimizer.zero_grad(set_to_none=True)
@@ -127,30 +105,48 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
     
     for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         curr_step = epoch * len(data_loader) + i
+        is_accumulating = args.gradient_strategy == "gradient_accumulation"
+        accumulation_group_start = (i // args.accum_step) * args.accum_step if is_accumulating else i
+        accumulation_group_size = (
+            min(args.accum_step, len(data_loader) - accumulation_group_start)
+            if is_accumulating else 1
+        )
+        should_update = (
+            not is_accumulating
+            or (i + 1) % args.accum_step == 0
+            or i + 1 == len(data_loader)
+        )
         samples = samples.to(device)
         uses_text_inputs = model_uses_text_inputs(m)
         requires_encode_and_save = model_requires_encode_and_save(m)
         if uses_text_inputs:
             text = _get_text_inputs_for_targets(targets, data_loader.dataset)
-            targets = _move_targets_to_device(targets, device, include_sub_labels=args.subject_class)
-            kwargs = {'targets':targets, 'text':text}
+            # NOTE: change the way of preparing text inputs.
+            prompt= getattr(data_loader.dataset, 'verb_prompt', {})
+            targets = _move_targets_to_device(targets, device)
+            kwargs = {'targets':targets, 'text':text, 'prompt':prompt}
         else:
-            targets = _move_targets_to_device(targets, device, include_sub_labels=args.subject_class)
+            targets = _move_targets_to_device(targets, device)
             kwargs = {'targets':targets}
         
-        ctx = model.no_sync() if args.gradient_strategy == "gradient_accumulation" and (i+1) % args.accum_step != 0 else contextlib.nullcontext()
-        with ctx:   # for gradient accumulation
+        sync_context = (
+            model.no_sync()
+            if is_accumulating and not should_update and isinstance(model, torch.nn.parallel.DistributedDataParallel)
+            else contextlib.nullcontext()
+        )
+        with sync_context:
             if requires_encode_and_save:
-                kwargs = merge_batch_data(kwargs, 
-                                        use_no_obj_token = args.use_no_obj_token,
-                                        use_all_text_labels = args.use_all_text_labels,
-                                        negative_text_sampling = args.negative_text_sampling,
-                                        sampling_stategy = args.sampling_stategy,
-                                        data_loader = data_loader)
+                kwargs = merge_batch_data(
+                    kwargs,
+                    use_no_obj_token=args.use_no_obj_token,
+                    use_all_text_labels=getattr(args, 'use_all_text_labels', False),
+                    negative_text_sampling=getattr(args, 'negative_text_sampling', 0),
+                    sampling_stategy=getattr(args, 'sampling_stategy', None) or 'freq',
+                    data_loader=data_loader,
+                )
+            if requires_encode_and_save:
                 memory_cache = model(samples, encode_and_save=True, **kwargs)
                 outputs = model(samples, encode_and_save=False, memory_cache=memory_cache, **kwargs)
-                if hasattr(data_loader.dataset, 'rel_feature') and 'hard_mining' in args.sampling_stategy:
-                    update_rel_obj_memory(data_loader, memory_cache['text_memory_bf_resize'], kwargs['text'])
             else:
                 outputs = model(samples, **kwargs)
             
@@ -158,8 +154,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             weight_dict = criterion.weight_dict
             losses = sum(loss_dict[k] * weight_dict[k] for k in loss_dict.keys() if k in weight_dict)
 
-            if args.gradient_strategy == "gradient_accumulation":
-                losses = losses / args.accum_step
+            if is_accumulating:
+                # Scale the final partial group by the number of batches it contains.
+                losses = losses / accumulation_group_size
                 losses.backward()
                 log_none_grad_parameters(model, args=args, prefix=f"epoch={epoch}, iter={i}")
             else:   # gradient_strategy == "vanilla"
@@ -170,7 +167,7 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
                     torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
         
         ## Gradient accumulation
-        if args.gradient_strategy == "gradient_accumulation" and (i+1) % args.accum_step == 0:
+        if is_accumulating and should_update:
             if max_norm > 0:
                 torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
             optimizer.step()
@@ -179,8 +176,9 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             if i==len(data_loader)-1:
                 print(f'Optimizer step per epoch: {counter}')
         elif args.gradient_strategy == "vanilla":
-            if max_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
+            # Gradients were already clipped once, right after backward() above.
+            # Clipping a second time here would rescale an already-rescaled norm,
+            # silently shrinking the update again on every step.
             optimizer.step()
         
         ## Log all loss values    
@@ -188,10 +186,6 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
         loss_dict_reduced = utils.reduce_dict(loss_dict)
         loss_dict_reduced_unscaled = {f'{k}_unscaled': v
                                       for k, v in loss_dict_reduced.items()}
-        # if hasattr(model,'Iterative'):
-        #     loss_dict_reduced_scaled = exponential_inc_iterative_loss(
-        #         loss_dict_reduced, weight_dict, model)
-        # else:
         loss_dict_reduced_scaled = {k: v * weight_dict[k]
                                     for k, v in loss_dict_reduced.items() if k in weight_dict}                                 
 
@@ -204,43 +198,6 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             print(loss_dict_reduced)
             sys.exit(1)
 
-        '''
-        ## New gradient update
-        if args.gradient_strategy == "gradient_accumulation":
-            assert len(args.iterative_paradigm) > 1 
-            # Method 1
-            if (i+1) % len(args.iterative_paradigm) == 1:
-                accumulation_losses = losses
-            elif (i+1) % len(args.iterative_paradigm) == 0:
-                # print("gradient_accumulation")
-                accumulation_losses += losses * 1 # 1 # 0.2 
-                optimizer.zero_grad()
-                accumulation_losses.backward()
-                if max_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-                optimizer.step()
-            else:
-                accumulation_losses += losses
-
-            # Method 2
-            losses = losses / len(args.iterative_paradigm)   
-            losses.backward()
-            # # * weight_list[iterative_paradigm[(i+1) % len(iterative_paradigm)]]
-            # # If you want to add loss weights, you can use a new list containing weights like [w_dataset0, w_dataset1, w_dataset2].
-            if (i+1) % len(args.iterative_paradigm) == 0:
-                print("gradient_accumulation")
-                optimizer.zero_grad()
-                if max_norm > 0:
-                    torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-                optimizer.step()
-        elif args.gradient_strategy == "vanilla":
-            # print('vanilla')
-            optimizer.zero_grad()
-            losses.backward()
-            if max_norm > 0:
-                torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm)
-            optimizer.step()
-        '''
 
         if args.schedule is not None:
             adjust_learning_rate(
@@ -252,17 +209,16 @@ def train_one_epoch(model: torch.nn.Module, criterion: torch.nn.Module,
             )
         
         metric_logger.update(loss=loss_value, **loss_dict_reduced_scaled, **loss_dict_reduced_unscaled)
-        if hasattr(criterion, 'loss_labels'):
-            metric_logger.update(class_error=loss_dict_reduced['class_error'])
         if 'obj_class_error' in loss_dict_reduced.keys():
             metric_logger.update(obj_class_error=loss_dict_reduced['obj_class_error'])
-        if 'sub_class_error' in loss_dict_reduced.keys():
-            metric_logger.update(sub_class_error=loss_dict_reduced['sub_class_error'])
         metric_logger.update(lr=optimizer.param_groups[0]["lr"])
         metric_logger.update(lr_backbone=optimizer.param_groups[1]["lr"])
         if len(optimizer.param_groups) == 3:
             metric_logger.update(lr_text_encoder=optimizer.param_groups[2]["lr"])
-    
+
+        # Release references to batch tensors before the next forward pass.
+        samples = targets = kwargs = outputs = memory_cache = loss_dict = losses = None
+
         # print(loss_dict_reduced['sub_class_error'])
     
     # gather the stats from all processes
@@ -360,18 +316,28 @@ def evaluate(model, criterion, postprocessors, data_loader, base_ds, device, out
 
 
 @torch.no_grad()
-def evaluate_hoi(dataset_file, model, postprocessors, data_loader, subject_category_id, device, args):
+def evaluate_hoi(model, postprocessors, data_loader, subject_category_id, device, args):
     model.eval()
+    if os.environ.get('EVAL_PROFILE', '0') == '1':
+        # Timing / memory numbers are only valid for a bare model on a single GPU.
+        assert not isinstance(model, torch.nn.parallel.DistributedDataParallel), "EVAL_PROFILE=1: model must not be wrapped in DDP"
+        assert utils.get_world_size() == 1, "EVAL_PROFILE=1 requires a single process (NPROC_PER_NODE=1)"
 
     metric_logger = utils.MetricLogger(delimiter="  ")
     header = 'Test:'
 
     preds = []
     gts = []
-    indices = []
     # filename_list = []
     print_freq = 500
-    for samples, targets in metric_logger.log_every(data_loader, print_freq, header):
+    # Same measurement protocol as evaluate_hoi_with_text: only batches after the warmup are timed.
+    warmup_batches = 30
+    inf_total_time, n_clips, n_frames = 0, 0, 0
+    sample_unit = 'frame' if args.sample_mode == 'frame' else 'clip'
+    use_cuda = torch.device(device).type == 'cuda'
+    if use_cuda:
+        torch.cuda.reset_peak_memory_stats(device)
+    for batch_i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         # targets: tuple, len(tuple) = batch_size
         #          element in tuple: a dict, whose keys are ['orig_size', 'size', 'boxes', 'labels', 'id', 'hois']
                  
@@ -380,20 +346,46 @@ def evaluate_hoi(dataset_file, model, postprocessors, data_loader, subject_categ
         # print('')
         samples = samples.to(device)
 
-        outputs = model(samples)
-        # outputs: a dict, whose keys are (['pred_obj_logits', 'pred_verb_logits', 
-        #                                'pred_sub_boxes', 'pred_obj_boxes', 'aux_outputs'])
-        # print(outputs[''])
-        
-        orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
-        # orig_target_sizes shape [bs, 2]
-        results = postprocessors['hoi'](outputs, orig_target_sizes)
+        if batch_i == 0 and os.environ.get('EVAL_PROFILE', '0') == '1':
+            # One-off, untimed profiling pass (aten ops only -> FLOPs are a lower bound; counted as 2*MACs).
+            n_total = sum(p.numel() for p in model.parameters())
+            n_train = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            print(f"Params: total {n_total / 1e6:.2f} M, trainable {n_train / 1e6:.2f} M")
+            print(f"Input tensor (first batch): {tuple(samples.tensors.shape)}")
+            from torch.utils.flop_counter import FlopCounterMode
+            # enable_grad: FlopCounterMode's module tracker asserts on grad-less parameters under no_grad.
+            with torch.enable_grad(), FlopCounterMode(display=False) as flop_counter:
+                model(samples)
+            print(f"GFLOPs per {sample_unit} (aten ops only; {samples.tensors.shape[0]} frames "
+                  f"in {len(targets)} {sample_unit}(s)): "
+                  f"{flop_counter.get_total_flops() / 1e9 / len(targets):.2f}")
+            if use_cuda:
+                # drop the grad-enabled profiling footprint from the reported peak
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(device)
+        if use_cuda:
+            torch.cuda.synchronize(device)   # H2D copy is not billed to the model
+        start_time = time.perf_counter()
+        with torch.inference_mode():
+            outputs = model(samples)
+            # outputs: a dict, whose keys are (['pred_obj_logits', 'pred_verb_logits',
+            #                                'pred_sub_boxes', 'pred_obj_boxes', 'aux_outputs'])
+            orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
+            # orig_target_sizes shape [bs, 2]
+            results = postprocessors['hoi'](outputs, orig_target_sizes)
+        if use_cuda:
+            torch.cuda.synchronize(device)   # wait for queued kernels
+        if batch_i >= warmup_batches:
+            inf_total_time += time.perf_counter() - start_time
+            n_clips += len(targets)
+            n_frames += samples.tensors.shape[0]   # (batch*max_length, 3, H, W): one entry per frame
 
         # print(len(list(itertools.chain.from_iterable(utils.all_gather(results)))))
         # print(list(itertools.chain.from_iterable(utils.all_gather(results)))[0])
         
         # collect preds and gts from all ranks
-        results=[{k: v.detach().cpu() for k, v in r.items() if torch.is_tensor(v)} for r in results]
+        # clone: results were produced under inference_mode; make them ordinary tensors for the evaluator
+        results=[{k: v.detach().cpu().clone() for k, v in r.items() if torch.is_tensor(v)} for r in results]
         preds.extend(list(itertools.chain.from_iterable(utils.all_gather(results))))
         # all rank must run this line to gather data
         # For avoiding a runtime error, the copy is used    
@@ -403,116 +395,35 @@ def evaluate_hoi(dataset_file, model, postprocessors, data_loader, subject_categ
         # # Add for evaluation
         # filename_list += [t['filename'] for t in targets]
 
+    if use_cuda:
+        print(f"Peak GPU memory: allocated {torch.cuda.max_memory_allocated(device) / 2**20:.0f} MiB, "
+              f"reserved {torch.cuda.max_memory_reserved(device) / 2**20:.0f} MiB")
+    if inf_total_time > 0:
+        print(f"Timed {n_clips} {sample_unit}s / {n_frames} frames "
+              f"(skipped {min(warmup_batches, batch_i + 1)} warmup batches, "
+              f"batch_size={args.batch_size})")
+        print(f"Avg latency: {inf_total_time / n_clips * 1000:.2f} ms/{sample_unit}")
+        print(f"FPS (frames): {n_frames / inf_total_time:.2f}")
+
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
-    stats=None
     if utils.is_main_process():
-        # remove duplicate items
-        img_ids = [img_gts['id'] for img_gts in gts]
-        _, indices = np.unique(img_ids, return_index=True)
-        preds = [img_preds for i, img_preds in enumerate(preds) if i in indices]
-        gts = [img_gts for i, img_gts in enumerate(gts) if i in indices]
-
-        if args.sample_mode == 'frame':
-            print(f"Detection: totally {len(preds)} items")
-            for pred, gt in zip(preds, gts):
-                pred['boxes']=torch.cat((pred['sub_boxes'], pred['obj_boxes']), dim=0)
-                pred['labels']=torch.cat((pred['sub_labels'], pred['obj_labels']), dim=0)
-                ids=torch.arange(len(pred['boxes']))
-                pred['sub_ids']= ids[:ids.shape[0]//2]
-                pred['obj_ids']= ids[ids.shape[0]//2:]
-            stats = get_metrics(preds, gts, subject_category_id, data_loader, dataset_file, args)
-        else:
-            preds_clip, gts_clip = [], []
-            preds_clip_future, gts_clip_future = [[] for _ in range(4)], [[] for _ in range(4)]
-            future=[1,3,5,7]
-
-            for pred, gt in zip(preds, gts):
-                p={k: v.chunk(args.max_length, dim=0)[-1] for k, v in pred.items() if type(v) is torch.Tensor}
-                g = {k: v[-1] for k, v in gt.items() if k in ['annots', 'hois', 'file_names']}
-               
-                p['boxes']=torch.cat((p['sub_boxes'], p['obj_boxes']), dim=0)
-                p['labels']=torch.cat((p['sub_labels'], p['obj_labels']), dim=0)
-                ids=torch.arange(len(p['boxes']))
-                p['sub_ids']= ids[:ids.shape[0]//2]
-                p['obj_ids']= ids[ids.shape[0]//2:]
-                g = {k: v[-1] for k, v in gt.items() if k in ['boxes', 'labels', 'hois', 'file_names']}
-                
-                if len(g['hois'])==0:
-                    continue
-                preds_clip.append(p)    
-                gts_clip.append(g)
-                
-                if 'future' in gt:   # anticipation
-                    verb_scores_future = pred['verb_scores_future'].chunk(4, dim=0)
-                    g_future = {'boxes': g['boxes'], 'labels': g['labels']}
-                    for f, hoi in zip(gt['future'], gt['hois_future']):
-                        i=future.index(f)
-                        p=copy.deepcopy(p)
-                        p['verb_scores'] = verb_scores_future[i]
-                        g = copy.deepcopy(g_future)
-                        g['hois']=hoi
-                        preds_clip_future[i].append(p)    
-                        gts_clip_future[i].append(g)
-            
-            print(f"Detection: totally {len(preds_clip)} items")
-            stats = get_metrics(preds_clip, gts_clip, subject_category_id, data_loader, dataset_file, args)
-            for f,p,g in zip(future,preds_clip_future, gts_clip_future):
-                if not p:
-                    print("No items in future ", f)
-                    continue
-                print(f"future {f}: totally {len(p)} items")
-                stats_future = get_metrics(p, g, subject_category_id, data_loader, dataset_file, args, suffix=f'_f{f}')
-                stats_future = {k+f'_f{f}': v for k, v in stats_future.items()}
-                stats.update(stats_future)
-            '''if len(preds_clip_f3) > 0:
-                print(f"future 3: totally {len(preds_clip_f3)} items")
-                stats_f3 = get_metrics(preds_clip_f3, gts_clip_f3, subject_category_id, data_loader, dataset_file, args, suffix='_f3')
-                stats_f3 = {k+'_f3': v for k, v in stats_f3.items()}
-                stats.update(stats_f3)
-            if len(preds_clip_f5) > 0:
-                print(f"future 5: totally {len(preds_clip_f5)} items")
-                stats_f5 = get_metrics(preds_clip_f5, gts_clip_f5, subject_category_id, data_loader, dataset_file, args, suffix='_f5')
-                stats_f5 = {k+'_f5': v for k, v in stats_f5.items()}
-                stats.update(stats_f5)
-            if len(preds_clip_f7) > 0:
-                print(f"future 7: totally {len(preds_clip_f7)} items")
-                stats_f7 = get_metrics(preds_clip_f7, gts_clip_f7, subject_category_id, data_loader, dataset_file, args, suffix='_f7')
-                stats_f7 = {k+'_f7': v for k, v in stats_f7.items()}
-                stats.update(stats_f7)'''
-    return stats
-
-
-def get_metrics(preds, gts, subject_category_id, data_loader, dataset_file, args, suffix=''):
-    # evaluate
-        if dataset_file == 'hico':
-            # np.savez('eval_stat_best.npz', preds = preds, gts = gts, subject_category_id = subject_category_id, 
-            #                         rare_triplets = data_loader.dataset.rare_triplets,
-            #                         non_rare_triplets = data_loader.dataset.non_rare_triplets, 
-            #                         correct_mat = data_loader.dataset.correct_mat,
-            #                         filename_list = filename_list)
-            evaluator = HICOEvaluator(preds, gts, subject_category_id, data_loader.dataset.rare_triplets,
-                                    data_loader.dataset.non_rare_triplets, data_loader.dataset.correct_mat, args)
-        elif dataset_file == 'vcoco':
-            evaluator = VCOCOEvaluator(preds, gts, subject_category_id, data_loader.dataset.correct_mat, args)
-        elif dataset_file == 'vidhoi':
-            evaluator = VidHOIEvaluator(preds, gts, subject_category_id, args)
-        elif dataset_file == 'ag':
-            evaluator = AGEvaluator(preds, gts, subject_category_id, args, suffix=suffix)
-        else:
-            raise NotImplementedError("datafile type is not supported")
-        stats = evaluator.evaluate()
-        return stats
+        return _evaluate_hoi_predictions(preds, gts, subject_category_id, args)
 
 
 @torch.no_grad()
-def evaluate_hoi_with_text(dataset_file, model, postprocessors, data_loader, dataset_val, subject_category_id, device, args):
+def evaluate_hoi_with_text(model, postprocessors, data_loader, dataset_val, subject_category_id, device, args):
     model.eval()
+    if os.environ.get('EVAL_PROFILE', '0') == '1':
+        # Timing / memory numbers are only valid for a bare model on a single GPU.
+        assert not isinstance(model, torch.nn.parallel.DistributedDataParallel), "EVAL_PROFILE=1: model must not be wrapped in DDP"
+        assert utils.get_world_size() == 1, "EVAL_PROFILE=1 requires a single process (NPROC_PER_NODE=1)"
     model_for_text = model.module if hasattr(model, "module") else model
 
     metric_logger = utils.MetricLogger(delimiter="  ")
     header = 'Test:'
     requires_encode_and_save = model_requires_encode_and_save(model_for_text)
+    sample_unit = 'frame' if args.sample_mode == 'frame' else 'clip'
 
     if requires_encode_and_save:
         # Prepare the text embeddings
@@ -528,13 +439,8 @@ def evaluate_hoi_with_text(dataset_file, model, postprocessors, data_loader, dat
             #            'attention_mask' shape: [text_num, max_token_num]
         encoded_flat_text = model_for_text.transformer.text_encoder(**flat_tokenized)
         text_memory = encoded_flat_text.pooler_output
-        if args.RLIP_ParSe_v2 or args.RLIP_ParSe_Clip_v2:
+        if args.fusion_type == "GLIP_attn":
             text_memory_resized = text_memory
-        elif args.RLIP_ParSeD_v2 or args.RLIP_ParSeDA_v2:
-            if args.fusion_type == "GLIP_attn":
-                text_memory_resized = text_memory
-            else:
-                text_memory_resized = model_for_text.transformer.resizer(text_memory)
         else:
             text_memory_resized = model_for_text.transformer.resizer(text_memory)
         text_memory_resized = text_memory_resized.unsqueeze(dim = 1).repeat(1, args.batch_size, 1)
@@ -549,15 +455,24 @@ def evaluate_hoi_with_text(dataset_file, model, postprocessors, data_loader, dat
 
     preds = []
     gts = []
-    indices = []
-    filename_list = []
     print_freq = 500
     inf_total_time = 0
+    # Only batches after the warmup are timed; a sample is a clip of max_length frames.
+    warmup_batches = 30   # untimed forward passes (CUDA/cuDNN init, allocator warm-up); still used for the metrics
+    n_frames = 0   # frames in the timed batches
+    n_clips = 0    # clips in the timed batches
+    use_cuda = torch.device(device).type == 'cuda'
+    if use_cuda:
+        # Peak-memory stats start from here: weights already on GPU are still counted,
+        # but the text-encoding / earlier allocations' peaks are discarded.
+        torch.cuda.reset_peak_memory_stats(device)
     for batch_i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
         # targets: tuple, len(tuple) = batch_size
         #          element in tuple: a dict, whose keys are ['orig_size', 'size', 'boxes', 'labels', 'id', 'hois']
                  
         samples = samples.to(device)
+        # tensors: (batch_size*max_length, 3, H, W) -> one entry per frame
+        is_timed = batch_i >= warmup_batches
         # Prepare kwargs:
         # This step must be done in the loop, due to the fact that last epoch may not have batch_size samples
         if requires_encode_and_save and args.batch_size != samples.tensors.shape[0]:
@@ -566,330 +481,152 @@ def evaluate_hoi_with_text(dataset_file, model, postprocessors, data_loader, dat
             text = (text_attention_mask_short, text_memory_resized_short, obj_pred_names_sums)
             kwargs = {'text': text}
 
-        start_time = time.time()
-        if requires_encode_and_save:
-            memory_cache = model(samples, encode_and_save=True, **kwargs)
-            outputs = model(samples, encode_and_save=False, memory_cache=memory_cache, **kwargs)
-        else:
-            text = _get_text_inputs_for_targets(targets, dataset_val)
-            kwargs = {'text': text}
-            outputs = model(samples, **kwargs)
-        # outputs: a dict, whose keys are (['pred_obj_logits', 'pred_verb_logits', 
-        #                                'pred_sub_boxes', 'pred_obj_boxes', 'aux_outputs'])
-        # orig_target_sizes shape [bs, 2]
-        orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
-        if outputs['pred_verb_logits'].shape[2] == len(dataset_val.verb_text) + 1:
-            outputs['pred_verb_logits'] = outputs['pred_verb_logits'][:,:,:-1]
-        results = postprocessors['hoi'](outputs, orig_target_sizes)
+        if batch_i == 0 and os.environ.get('EVAL_PROFILE', '0') == '1':
+            # One-off, untimed profiling pass on the first batch (EVAL_PROFILE=1, eval only).
+            n_total = sum(p.numel() for p in model_for_text.parameters())
+            n_train = sum(p.numel() for p in model_for_text.parameters() if p.requires_grad)
+            print(f"Params: total {n_total / 1e6:.2f} M, trainable {n_train / 1e6:.2f} M "
+                  f"(frozen backbone is included in total)")
+            # diagnostics for reading allocated memory: weights vs. activations, and input size
+            print(f"Input tensor (first batch): {tuple(samples.tensors.shape)}")
+            if use_cuda:
+                print(f"Weights resident: {torch.cuda.memory_allocated(device) / 2**20:.0f} MiB; param dtypes: "
+                      + ", ".join(f"{str(k).replace('torch.', '')} {v / 1e6:.1f} M" for k, v in
+                                  {d: sum(q.numel() for q in model_for_text.parameters() if q.dtype == d)
+                                   for d in {q.dtype for q in model_for_text.parameters()}}.items()))
+            # FlopCounterMode only counts aten matmul/conv/sdpa-style ops: custom CUDA kernels
+            # such as MSDeformAttn are excluded, so this is a lower bound.
+            # FLOPs are for ONE batch (batch_size clips of max_length frames), counted as 2*MACs.
+            from torch.utils.flop_counter import FlopCounterMode
+            # enable_grad: FlopCounterMode's module tracker asserts on grad-less parameters under no_grad.
+            with torch.enable_grad(), FlopCounterMode(display=False) as flop_counter:
+                if requires_encode_and_save:
+                    _cache = model(samples, encode_and_save=True, **kwargs)
+                    model(samples, encode_and_save=False, memory_cache=_cache, **kwargs)
+                else:
+                    model(samples, text=_get_text_inputs_for_targets(targets, dataset_val),
+                          prompt=getattr(data_loader.dataset, 'verb_prompt', {}))
+            print(f"GFLOPs per {sample_unit} (aten ops only; {samples.tensors.shape[0]} frames in {len(targets)} {sample_unit}(s)): "
+                  f"{flop_counter.get_total_flops() / 1e9 / len(targets):.2f}")
+            if use_cuda:
+                # the profiling pass must not leak into the reported peak memory; empty_cache also drops
+                # the blocks it cached (grad-enabled activations), otherwise "reserved" is inflated
+                torch.cuda.empty_cache()
+                torch.cuda.reset_peak_memory_stats(device)
+        if use_cuda:
+            # CUDA kernels are async: wait for the H2D copy so it is not billed to the model.
+            torch.cuda.synchronize(device)
+        start_time = time.perf_counter()
+        # Timed region runs under inference_mode (inputs were created outside it, so they are normal tensors;
+        # the FLOPs profiling above needs autograd bookkeeping and therefore cannot run in inference_mode).
+        with torch.inference_mode():
+            if requires_encode_and_save:
+                memory_cache = model(samples, encode_and_save=True, **kwargs)
+                outputs = model(samples, encode_and_save=False, memory_cache=memory_cache, **kwargs)
+            else:
+                text = _get_text_inputs_for_targets(targets, dataset_val)
+                # NOTE: change the way of preparing text inputs.
+                prompt= getattr(data_loader.dataset, 'verb_prompt', {})
+                kwargs = {'text': text,'prompt':prompt}
+                outputs = model(samples, **kwargs)
+            # outputs: a dict, whose keys are (['pred_obj_logits', 'pred_verb_logits',
+            #                                'pred_sub_boxes', 'pred_obj_boxes', 'aux_outputs'])
+            # orig_target_sizes shape [bs, 2]
+            orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
+            if outputs['pred_verb_logits'].shape[2] == len(dataset_val.verb_text) + 1:
+                outputs['pred_verb_logits'] = outputs['pred_verb_logits'][:,:,:-1]
+            results = postprocessors['hoi'](outputs, orig_target_sizes)
 
-        ### Print FPS: this is only valid when batch_size == 1.
-        inf_total_time += (time.time() - start_time)
-        if (batch_i+1)%300 == 0:
-            print(f"FPS: {(batch_i+1)/inf_total_time}. (this is only valid when batch_size == 1)")
+        if use_cuda:
+            # Wait for all queued kernels, otherwise perf_counter only measures kernel launch.
+            torch.cuda.synchronize(device)
+        if is_timed:
+            inf_total_time += (time.perf_counter() - start_time)
+            n_frames += samples.tensors.shape[0]
+            n_clips += len(targets)
+            if (batch_i + 1) % 300 == 0:
+                print(f"[timed] {n_clips} {sample_unit}s: {inf_total_time / n_clips * 1000:.2f} ms/{sample_unit}, "
+                      f"FPS {n_frames / inf_total_time:.2f} (frames)")
         
         # preds: merge predicted batch data
-        results=[{k: v.detach().cpu() for k, v in r.items() if torch.is_tensor(v)} for r in results]
+        # clone: results were produced under inference_mode; make them ordinary tensors for the evaluator
+        results=[{k: v.detach().cpu().clone() for k, v in r.items() if torch.is_tensor(v)} for r in results]
         preds.extend(list(itertools.chain.from_iterable(utils.all_gather(results))))
         # For avoiding a runtime error, the copy is used
         # gts: merge ground truth batch data
         gts.extend(list(itertools.chain.from_iterable(utils.all_gather(copy.deepcopy(targets)))))
 
-        # Add for evaluation
-        filename_list += [t['file_names'] for t in targets if 'file_names' in t]
+    if use_cuda:
+        # allocated = tensors actually in use at peak; reserved = what the caching allocator holds
+        # (closer to nvidia-smi). Both include model weights.
+        print(f"Peak GPU memory: allocated {torch.cuda.max_memory_allocated(device) / 2**20:.0f} MiB, "
+              f"reserved {torch.cuda.max_memory_reserved(device) / 2**20:.0f} MiB")
+    if inf_total_time > 0:
+        # latency is per clip (max_length frames per forward); FPS counts frames
+        print(f"Timed {n_clips} {sample_unit}s / {n_frames} frames (skipped {min(warmup_batches, batch_i + 1)} warmup batches, "
+              f"batch_size={args.batch_size})")
+        print(f"Avg latency: {inf_total_time / n_clips * 1000:.2f} ms/{sample_unit}")
+        print(f"FPS (frames): {n_frames / inf_total_time:.2f}")
+    else:
+        print(f"WARNING: fewer than {warmup_batches + 1} batches, nothing was timed")
 
     # gather the stats from all processes
     metric_logger.synchronize_between_processes()
 
-    img_ids = [img_gts['id'] for img_gts in gts]
-    _, indices = np.unique(img_ids, return_index=True)
-    preds = [img_preds for i, img_preds in enumerate(preds) if i in indices]
-    gts = [img_gts for i, img_gts in enumerate(gts) if i in indices]
-    
+    return _evaluate_hoi_predictions(preds, gts, subject_category_id, args)
+
+
+def _format_hoi_pairs(pred):
+    pair_count = len(pred['sub_boxes'])
+    ids = torch.arange(pair_count)
+    return dict(
+        pred,
+        boxes=torch.cat((pred['sub_boxes'], pred['obj_boxes']), dim=0),
+        labels=torch.cat((pred['sub_labels'], pred['obj_labels']), dim=0),
+        sub_ids=ids,
+        obj_ids=ids + pair_count,
+    )
+
+
+def _evaluate_hoi_predictions(preds, gts, subject_category_id, args):
+    _, indices = np.unique([gt['id'] for gt in gts], return_index=True)
+    indices = set(indices)
     if args.sample_mode == 'frame':
-            print(f"Detection: totally {len(preds)} items")
-            for pred, gt in zip(preds, gts):
-                pred['boxes']=torch.cat((pred['sub_boxes'], pred['obj_boxes']), dim=0)
-                pred['labels']=torch.cat((pred['sub_labels'], pred['obj_labels']), dim=0)
-                ids=torch.arange(len(pred['boxes']))
-                pred['sub_ids']= ids[:ids.shape[0]//2]
-                pred['obj_ids']= ids[ids.shape[0]//2:]
-            stats = get_metrics(preds, gts, subject_category_id, data_loader, dataset_file, args)
-    
-    if args.sample_mode != 'frame':
-            preds_clip, gts_clip = [], []
-            preds_clip_future, gts_clip_future = [[] for _ in range(4)], [[] for _ in range(4)]
-            future=[1,3,5,7]
+        frame_preds = [_format_hoi_pairs(pred) for index, pred in enumerate(preds) if index in indices]
+        frame_gts = [gt for index, gt in enumerate(gts) if index in indices]
+        print(f"Detection: totally {len(frame_preds)} items")
+        return VidHOIEvaluator(frame_preds, frame_gts, subject_category_id, args).evaluate()
 
-            for pred, gt in zip(preds, gts):
-                p={k: v.chunk(args.max_length, dim=0)[-1] for k, v in pred.items() if type(v) is torch.Tensor}
-                g = {k: v[-1] for k, v in gt.items() if k in ['annots', 'hois', 'file_names']}
-               
-                p['boxes']=torch.cat((p['sub_boxes'], p['obj_boxes']), dim=0)
-                p['labels']=torch.cat((p['sub_labels'], p['obj_labels']), dim=0)
-                ids=torch.arange(len(p['boxes']))
-                p['sub_ids']= ids[:ids.shape[0]//2]
-                p['obj_ids']= ids[ids.shape[0]//2:]
-                g = {k: v[-1] for k, v in gt.items() if k in ['boxes', 'labels', 'hois', 'file_names']}
-                
-                if len(g['hois'])==0:
-                    continue
-                preds_clip.append(p)    
-                gts_clip.append(g)
-                
-                if 'future' in gt:   # anticipation
-                    verb_scores_future = pred['verb_scores_future'].chunk(4, dim=0)
-                    g_future = {'boxes': g['boxes'], 'labels': g['labels']}
-                    for f, hoi in zip(gt['future'], gt['hois_future']):
-                        i=future.index(f)
-                        p=copy.deepcopy(p)
-                        p['verb_scores'] = verb_scores_future[i]
-                        g = copy.deepcopy(g_future)
-                        g['hois']=hoi
-                        preds_clip_future[i].append(p)    
-                        gts_clip_future[i].append(g)
-            
-            print(f"Detection: totally {len(preds_clip)} items")
-            stats = get_metrics(preds_clip, gts_clip, subject_category_id, data_loader, dataset_file, args)
-            for f,p,g in zip(future,preds_clip_future, gts_clip_future):
-                if not p:
-                    print("No items in future ", f)
-                    continue
-                print(f"future {f}: totally {len(p)} items")
-                stats_future = get_metrics(p, g, subject_category_id, data_loader, dataset_file, args, suffix=f'_f{f}')
-                stats_future = {k+f'_f{f}': v for k, v in stats_future.items()}
-                stats.update(stats_future)
-    return stats
+    preds_clip, gts_clip = [], []
+    horizons = (1, 3, 5, 7)
+    future_preds = {horizon: [] for horizon in horizons}
+    future_gts = {horizon: [] for horizon in horizons}
 
+    for index, (pred, gt) in enumerate(zip(preds, gts)):
+        if index not in indices or len(gt['hois'][-1]) == 0:
+            continue
+        last_pred = _format_hoi_pairs({
+            key: value.chunk(args.max_length, dim=0)[-1] for key, value in pred.items()
+        })
+        last_gt = {key: gt[key][-1] for key in ('boxes', 'labels', 'hois', 'file_names') if key in gt}
+        preds_clip.append(last_pred)
+        gts_clip.append(last_gt)
 
-@torch.no_grad()
-def evaluate_sgg_with_text(dataset_file, model, postprocessors, data_loader, dataset_val, device, args):
-    model.eval()
-    model_for_text = model.module if hasattr(model, "module") else model
+        if 'future' in gt and 'verb_scores_future' in pred:
+            scores = dict(zip(horizons, pred['verb_scores_future'].chunk(len(horizons), dim=0)))
+            for horizon, hois in zip(gt['future'], gt['hois_future']):
+                future_preds[horizon].append(dict(last_pred, verb_scores=scores[horizon]))
+                future_gts[horizon].append({'boxes': last_gt['boxes'], 'labels': last_gt['labels'], 'hois': hois})
 
-    metric_logger = utils.MetricLogger(delimiter="  ")
-    header = 'Test:'
-    requires_encode_and_save = model_requires_encode_and_save(model_for_text)
-
-    if requires_encode_and_save:
-        # Prepare the text embeddings
-        if args.use_no_obj_token:
-            obj_pred_names_sums = torch.tensor([[len(dataset_val.object_text) + 1, len(dataset_val.verb_text)]])
-            flat_text = dataset_val.object_text + ['no objects'] + dataset_val.verb_text
-        else:
-            obj_pred_names_sums = torch.tensor([[len(dataset_val.object_text), len(dataset_val.verb_text)]])
-            flat_text = dataset_val.object_text + dataset_val.verb_text
-        flat_tokenized = model_for_text.transformer.tokenizer.batch_encode_plus(flat_text, padding="longest", return_tensors="pt").to(device)
-            # tokenizer: dict_keys(['input_ids', 'attention_mask'])
-            #            'input_ids' shape: [text_num, max_token_num]
-            #            'attention_mask' shape: [text_num, max_token_num]
-        encoded_flat_text = model_for_text.transformer.text_encoder(**flat_tokenized)
-        text_memory = encoded_flat_text.pooler_output
-        if args.fusion_type=="GLIP_attn":
-            text_memory_resized = text_memory
-        else:
-            text_memory_resized = model_for_text.transformer.resizer(text_memory)
-        text_memory_resized = text_memory_resized.unsqueeze(dim = 1).repeat(1, args.batch_size, 1)
-        # text_attention_mask = torch.ones(text_memory_resized.shape[:2], device = device).bool()
-        text_attention_mask = torch.zeros(text_memory_resized.shape[:2], device = device).bool()
-        text = (text_attention_mask, text_memory_resized, obj_pred_names_sums)
-        kwargs = {'text':text}
-    else:
-        kwargs = {}
-
-    print("It is running evaluate_sgg_with_text......")
-
-    preds = []
-    gts = []
-    indices = []
-    filename_list = []
-    print_freq = 500
-    for i, (samples, targets) in enumerate(metric_logger.log_every(data_loader, print_freq, header)):
-        # if i == 100:
-        #     break
-        # targets: tuple, len(tuple) = batch_size
-        #          element in tuple: a dict, whose keys are ['orig_size', 'size', 'boxes', 'labels', 'id', 'hois']
-                 
-        samples = samples.to(device)
-        # Prepare kwargs:
-        # This step must be done in the loop, due to the fact that last epoch may not have batch_size samples
-        if requires_encode_and_save and args.batch_size != samples.tensors.shape[0]:
-            text_memory_resized_short = text_memory_resized[: , :samples.tensors.shape[0]]
-            text_attention_mask_short = text_attention_mask[: , :samples.tensors.shape[0]]
-            text = (text_attention_mask_short, text_memory_resized_short, obj_pred_names_sums)
-            kwargs = {'text': text}
-
-        if requires_encode_and_save:
-            memory_cache = model(samples, encode_and_save=True, **kwargs)
-            outputs = model(samples, encode_and_save=False, memory_cache=memory_cache, **kwargs)
-        else:
-            text = _get_text_inputs_for_targets(targets, dataset_val)
-            outputs = model(samples, text=text)
-        # outputs: a dict, whose keys are (['pred_obj_logits', 'pred_verb_logits', 
-        #                                'pred_sub_boxes', 'pred_obj_boxes', 'aux_outputs'])
-        # orig_target_sizes shape [bs, 2]
-        orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
-        if outputs['pred_verb_logits'].shape[2] == len(dataset_val.verb_text) + 1:
-            outputs['pred_verb_logits'] = outputs['pred_verb_logits'][:,:,:-1]
-        results = postprocessors['sgg'](outputs, orig_target_sizes)
-
-        # print(len(list(itertools.chain.from_iterable(utils.all_gather(results)))))
-        # print(list(itertools.chain.from_iterable(utils.all_gather(results)))[0])
-        
-        # preds: merge predicted batch data
-        preds.extend(list(itertools.chain.from_iterable(utils.all_gather(results))))
-        # For avoiding a runtime error, the copy is used
-        # gts: merge ground truth batch data
-        gts.extend(list(itertools.chain.from_iterable(utils.all_gather(copy.deepcopy(targets)))))
-
-        # Add for evaluation
-        filename_list += [t['filename'] for t in targets]
-
-    # gather the stats from all processes
-    metric_logger.synchronize_between_processes()
-
-    img_ids = [img_gts['id'] for img_gts in gts]
-    _, indices = np.unique(img_ids, return_index=True)
-    preds = [img_preds for i, img_preds in enumerate(preds) if i in indices]
-    gts = [img_gts for i, img_gts in enumerate(gts) if i in indices]
-
-    if dataset_file == 'oi_sgg':
-        evaluator_100 = OISGGEvaluator(preds, gts, data_loader.dataset.correct_mat, topK = 100, args = args)
-        evaluator_50 = OISGGEvaluator(preds, gts, data_loader.dataset.correct_mat, topK = 50, args = args)
-
-    stats_100 = evaluator_100.evaluate()
-    stats = evaluator_50.evaluate()
-    stats.update(stats_100)
-    evaluator_50.print_res(stats)
-
-    return stats
-
-
-
-@torch.no_grad()
-def evaluate_hoi_with_text_matching_uniformity(dataset_file, model, postprocessors, data_loader, dataset_val, subject_category_id, device, args):
-    model.eval()
-    model_for_text = model.module if hasattr(model, "module") else model
-    matcher = build_matcher(args)
-    verb_class_dict = {i:[] for i in range(117)}
-    save_relation_ft_path = os.path.join(args.output_dir or ".", "relation_features.npz")
-
-    metric_logger = utils.MetricLogger(delimiter="  ")
-    header = 'Test:'
-
-    # Prepare the text embeddings
-    if args.use_no_obj_token:
-        obj_pred_names_sums = torch.tensor([[len(dataset_val.object_text) + 1, len(dataset_val.verb_text)]])
-        flat_text = dataset_val.object_text + ['no objects'] + dataset_val.verb_text
-    else:
-        obj_pred_names_sums = torch.tensor([[len(dataset_val.object_text), len(dataset_val.verb_text)]])
-        flat_text = dataset_val.object_text + dataset_val.verb_text
-    flat_tokenized = model_for_text.transformer.tokenizer.batch_encode_plus(flat_text, padding="longest", return_tensors="pt").to(device)
-        # tokenizer: dict_keys(['input_ids', 'attention_mask'])
-        #            'input_ids' shape: [text_num, max_token_num]
-        #            'attention_mask' shape: [text_num, max_token_num]
-    encoded_flat_text = model_for_text.transformer.text_encoder(**flat_tokenized)
-    text_memory = encoded_flat_text.pooler_output
-    text_memory_resized = model_for_text.transformer.resizer(text_memory)
-    text_memory_resized = text_memory_resized.unsqueeze(dim = 1).repeat(1, args.batch_size, 1)
-    # text_attention_mask = torch.ones(text_memory_resized.shape[:2], device = device).bool()
-    text_attention_mask = torch.zeros(text_memory_resized.shape[:2], device = device).bool()
-    text = (text_attention_mask, text_memory_resized, obj_pred_names_sums)
-    kwargs = {'text':text}
-    
-
-    preds = []
-    gts = []
-    indices = []
-    print_freq = 500
-    for samples, targets in metric_logger.log_every(data_loader, print_freq, header):
-        # targets: tuple, len(tuple) = batch_size
-        #          element in tuple: a dict, whose keys are ['orig_size', 'size', 'boxes', 'labels', 'id', 'hois']
-        if hasattr(model_for_text.transformer, 'text_encoder'):
-            text = _get_text_inputs_for_targets(targets, data_loader.dataset)
-            # # Put all tensor variables into the targets
-            # targets = [{k: v.to(device) for k, v in t.items() if k not in ['filename', 'image_id', 'obj_classes', 'verb_classes']} for t in targets]
-            # Put all target variables into 'targets'
-            new_targets = []
-            for t in targets:
-                t_dict = {}
-                for k, v in t.items():
-                    if k not in ['filename', 'image_id', 'obj_classes', 'verb_classes', 'id']:
-                        # print(k)
-                        t_dict[k] = v.to(device)
-                    else:
-                        t_dict[k] = v
-                new_targets.append(t_dict)
-            targets = new_targets
-            
-            # kwargs = {'targets':new_targets, 'text':text}
-
-
-        samples = samples.to(device)
-        # Prepare kwargs:
-        # This step must be done in the loop, due to the fact that last epoch may not have batch_size samples
-        if args.batch_size != samples.tensors.shape[0]:
-            text_memory_resized_short = text_memory_resized[: , :samples.tensors.shape[0]]
-            text_attention_mask_short = text_attention_mask[: , :samples.tensors.shape[0]]
-            text = (text_attention_mask_short, text_memory_resized_short, obj_pred_names_sums)
-            kwargs = {'text': text}
-
-        memory_cache = model(samples, encode_and_save=True, **kwargs)
-        outputs = model(samples, encode_and_save=False, memory_cache=memory_cache, **kwargs)
-        indices = matcher(outputs, targets, return_cost = False)
-        # print(outputs.keys())
-        verb_feature = outputs['verb_decoder_out']
-        for bs_idx, (src_idx, gt_idx) in enumerate(indices):
-            for s, g in zip(src_idx, gt_idx):
-                verb_tensor = targets[bs_idx]['verb_labels'][g]
-                verb_idx_list = torch.nonzero(verb_tensor).squeeze(dim = -1)
-                for vil in verb_idx_list:
-                    verb_class_dict[vil.item()].append(verb_feature[bs_idx][s.item()].cpu().numpy())
-                    # print(len(verb_class_dict))
-        # with open(save_relation_ft_path, 'w') as outfile:
-        #     json.dump(verb_class_dict, outfile)
-        
-        
-
-        # outputs: a dict, whose keys are (['pred_obj_logits', 'pred_verb_logits', 
-        #                                'pred_sub_boxes', 'pred_obj_boxes', 'aux_outputs'])
-        # orig_target_sizes shape [bs, 2]
-        orig_target_sizes = torch.stack([t["orig_size"] for t in targets], dim=0)
-        if outputs['pred_verb_logits'].shape[2] == len(dataset_val.verb_text) + 1:
-            outputs['pred_verb_logits'] = outputs['pred_verb_logits'][:,:,:-1]
-        results = postprocessors['hoi'](outputs, orig_target_sizes)
-
-        # print(len(list(itertools.chain.from_iterable(utils.all_gather(results)))))
-        # print(list(itertools.chain.from_iterable(utils.all_gather(results)))[0])
-        
-        # preds: merge predicted batch data
-        preds.extend(list(itertools.chain.from_iterable(utils.all_gather(results))))
-        # For avoiding a runtime error, the copy is used
-        # gts: merge ground truth batch data
-        gts.extend(list(itertools.chain.from_iterable(utils.all_gather(copy.deepcopy(targets)))))
-
-    np.savez_compressed(save_relation_ft_path, 
-                        verb_class_dict = verb_class_dict)
-
-    # gather the stats from all processes
-    metric_logger.synchronize_between_processes()
-
-    img_ids = [img_gts['id'] for img_gts in gts]
-    _, indices = np.unique(img_ids, return_index=True)
-    preds = [img_preds for i, img_preds in enumerate(preds) if i in indices]
-    gts = [img_gts for i, img_gts in enumerate(gts) if i in indices]
-
-    if dataset_file == 'hico':
-        # np.savez('eval_stat_best.npz', preds = preds, gts = gts, subject_category_id = subject_category_id, 
-        #                         rare_triplets = data_loader.dataset.rare_triplets,
-        #                         non_rare_triplets = data_loader.dataset.non_rare_triplets, 
-        #                         correct_mat = data_loader.dataset.correct_mat)
-        evaluator = HICOEvaluator(preds, gts, subject_category_id, data_loader.dataset.rare_triplets,
-                                  data_loader.dataset.non_rare_triplets, data_loader.dataset.correct_mat, args)
-    elif dataset_file == 'vcoco':
-        evaluator = VCOCOEvaluator(preds, gts, subject_category_id, data_loader.dataset.correct_mat)
-
-    stats = evaluator.evaluate()
-
+    print(f"Detection: totally {len(preds_clip)} items")
+    stats = VidHOIEvaluator(preds_clip, gts_clip, subject_category_id, args).evaluate()
+    for horizon in horizons:
+        if not future_preds[horizon]:
+            print("No items in future ", horizon)
+            continue
+        print(f"future {horizon}: totally {len(future_preds[horizon])} items")
+        evaluator = VidHOIEvaluator(future_preds[horizon], future_gts[horizon], subject_category_id, args)
+        stats.update({f'{key}_f{horizon}': value for key, value in evaluator.evaluate().items()})
     return stats
 
 
@@ -1131,23 +868,6 @@ def sample_text(merged_list,
         return merged_list, new_verb_target
     else:
         return merged_list, verb_target
-
-def update_rel_obj_memory(data_loader, text_memory_bf_resize, text):
-    ### Update obj features
-    obj_text = text[0][0]
-    len_obj = len(obj_text)
-    new_obj_ft = text_memory_bf_resize.squeeze(dim = 1)[:len_obj]
-    for o, nft in zip(obj_text, new_obj_ft):
-        o_ind = data_loader.dataset.obj_feature[0].index(o)
-        data_loader.dataset.obj_feature[1][o_ind] = nft
-    
-    ### Update rel features
-    rel_text = text[0][1]
-    len_rel = len(rel_text)
-    new_rel_ft = text_memory_bf_resize.squeeze(dim = 1)[len_obj:(len_obj + len_rel)]
-    for r, nft in zip(rel_text, new_rel_ft):
-        r_ind = data_loader.dataset.rel_feature[0].index(r)
-        data_loader.dataset.rel_feature[1][r_ind] = nft     
 
 if __name__=="__main__":
     None

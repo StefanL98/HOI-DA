@@ -329,7 +329,7 @@ class HungarianMatcherClip(nn.Module):
         # method 1
         out_obj_prob = outputs['pred_obj_logits'].view(bs,self.num_frames,num_pred,-1).softmax(-1)  # [bs, num_frames, num_pred, num_classes]
         out_verb_prob = outputs['pred_verb_logits'].view(bs,self.num_frames,num_pred,-1).sigmoid()  #·[bs, num_frames, num_pred, num_verbs]
-        out_sub_bbox = outputs['pred_sub_boxes'].view(bs,self.num_frames,num_pred,-1).unsqueeze(3)  # [bs, num_frames, num_pred, 1， 4]
+        out_sub_bbox = outputs['pred_sub_boxes'].view(bs,self.num_frames,num_pred,-1).unsqueeze(3)  # [bs, num_frames, num_pred, 1, 4]
         out_obj_bbox = outputs['pred_obj_boxes'].view(bs,self.num_frames,num_pred,-1).unsqueeze(3)  # [bs, num_frames, num_pred, 1, 4]
 
         indices = []
@@ -351,18 +351,18 @@ class HungarianMatcherClip(nn.Module):
         for i in range(bs):
             tgt_obj_labels = targets[i]['obj_labels'].view(self.num_frames, -1)
             num_tgt = tgt_obj_labels.shape[1]
-            tgt_verb_labels = targets[i]['verb_labels'].view(self.num_frames, num_tgt, -1).transpose(1,2)  # [num_frames, num_verbs, num_tgt]
+            verb_count = targets[i]['verb_labels'].shape[-1]
+            tgt_verb_labels = targets[i]['verb_labels'].view(self.num_frames, num_tgt, verb_count).transpose(1, 2)
             tgt_sub_boxes = targets[i]['sub_boxes'].view(self.num_frames, -1, 4).unsqueeze(1)  # [num_frames, 1, num_tgt, 4]
             tgt_obj_boxes = targets[i]['obj_boxes'].view(self.num_frames, -1, 4).unsqueeze(1)  # [num_frames, 1, num_tgt, 4]
             tgt_valid = targets[i]['valid']  # [num_frames, num_tgt]
             
             verb_prob=out_verb_prob[i]
             
-            if 'future' in targets[i].keys():
-            #if num_future > 0:
-                assert "anticipation_verb_logits" in outputs, "anticipation_verb_logits not in outputs"
+            has_future = anticipation and 'future' in targets[i]
+            if has_future:
                 num_future = len(targets[i]['future'])
-                tgt_verb_labels_future = targets[i]['verb_labels_future'].view(num_future, num_tgt, -1).transpose(1,2)  # [num_future, num_frames, num_verbs, num_tgt]
+                tgt_verb_labels_future = targets[i]['verb_labels_future'].view(num_future, num_tgt, verb_count).transpose(1, 2)
                 tgt_verb_labels = torch.cat([tgt_verb_labels, tgt_verb_labels_future], dim=0)  # [num_frames + num_future, num_verbs, num_tgt]
                 #tgt_verb_labels = tgt_verb_labels_future
                 verb_prob_future = outputs['anticipation_verb_logits'][i].view(4, num_pred,-1)[:num_future].sigmoid()
@@ -411,24 +411,22 @@ class HungarianMatcherClip(nn.Module):
                 index_i.append(tgt_valid_j * num_pred + o)
                 index_j.append(tgt_valid_j * num_tgt + t)
                 
-                if 'future' in targets[i].keys():    # anticipation matching
+                if has_future:
                     tgt_valid_j_future = targets[i]['valid_future'][:, t].nonzero().flatten()
                     index_i_future.append(tgt_valid_j_future * num_pred + o)
                     index_j_future.append(tgt_valid_j_future * num_tgt + t)
-                else:
-                    index_i_future=None
-                    index_j_future=None
-            index_i = torch.cat(index_i).long()
-            index_j = torch.cat(index_j).long()
+            empty_indices = tgt_obj_labels.new_empty((0,))
+            index_i = torch.cat(index_i).long() if index_i else empty_indices
+            index_j = torch.cat(index_j).long() if index_j else empty_indices
             indices.append((index_i,index_j))
 
             if anticipation:
-                try:
-                    index_i_future = torch.cat(index_i_future).long()
-                    index_j_future = torch.cat(index_j_future).long()
-                except Exception:
-                    assert index_i_future is None and index_j_future is None, "index_i_future and index_j_future should be both None"
-                indices_future.append((index_i_future,index_j_future))
+                if has_future:
+                    future_i = torch.cat(index_i_future).long() if index_i_future else empty_indices
+                    future_j = torch.cat(index_j_future).long() if index_j_future else empty_indices
+                    indices_future.append((future_i, future_j))
+                else:
+                    indices_future.append((None, None))
             #else:
             #    indices_future.append((None, None))
             
@@ -535,29 +533,18 @@ class HungarianMatcherClip(nn.Module):
 
 
 def build_matcher(args):
-    if args.hoi or args.sgg or args.cross_modal_pretrain:
-        if args.sample_mode == 'frame':
-            return HungarianMatcherHOI(cost_obj_class=args.set_cost_obj_class, 
-                                   cost_verb_class=args.set_cost_verb_class,
-                                   cost_bbox=args.set_cost_bbox,
-                                   cost_giou=args.set_cost_giou,
-                                   subject_class = args.subject_class)
-        else:
-            return HungarianMatcherClip(cost_obj_class=args.set_cost_obj_class, 
-                                   cost_verb_class=args.set_cost_verb_class,
-                                   cost_bbox=args.set_cost_bbox,
-                                   cost_giou=args.set_cost_giou,
-                                   subject_class = args.subject_class,
-                                   num_frames = args.max_length,
-                                   detection_frame_weighting=args.detection_frame_weighting,
-                                   detection_frame_weight_power=args.detection_frame_weight_power)
-        # return HungarianMatcherHOI(cost_obj_class=args.set_cost_obj_class, 
-        #                            cost_verb_class=args.set_cost_verb_class,
-        #                            cost_bbox=args.set_cost_bbox,
-        #                            cost_giou=args.set_cost_giou,
-        #                            cross_modal_matching = args.ParSeDETRHOI)
-        #                         # if the model is ParSeDETRHOI, then we are using cross-modal matching to perform classifying
-    else:
-        return HungarianMatcher(cost_class=args.set_cost_class,
-                                cost_bbox=args.set_cost_bbox,
-                                cost_giou=args.set_cost_giou)
+    costs = dict(
+        cost_obj_class=args.set_cost_obj_class,
+        cost_verb_class=args.set_cost_verb_class,
+        cost_bbox=args.set_cost_bbox,
+        cost_giou=args.set_cost_giou,
+    )
+    if args.sample_mode == 'frame':
+        return HungarianMatcherHOI(**costs)
+    
+    return HungarianMatcherClip(
+        **costs,
+        num_frames=args.max_length,
+        detection_frame_weighting=args.detection_frame_weighting,
+        detection_frame_weight_power=args.detection_frame_weight_power,
+    )

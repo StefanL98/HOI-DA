@@ -12,7 +12,6 @@
 """
 Backbone modules.
 """
-from collections import OrderedDict
 import os
 
 import torch
@@ -173,8 +172,7 @@ class Joiner(nn.Sequential):
 def build_backbone(args):
     position_embedding = build_position_encoding(args)
     train_backbone = args.lr_backbone > 0
-    return_interm_layers = args.masks # or (args.num_feature_levels > 1)
-    backbone = Backbone(args.backbone, train_backbone, return_interm_layers, args.dilation, load_backbone=args.load_backbone)
+    backbone = Backbone(args.backbone, train_backbone, False, args.dilation, load_backbone=args.load_backbone)
     model = Joiner(backbone, position_embedding)
     model.num_channels = backbone.num_channels
     return model

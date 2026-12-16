@@ -220,7 +220,7 @@ class ParSeTransformer(nn.Module):
                 text_attention_mask, text_memory_resized, obj_pred_names_sums = text
 
             # Concat on the sequence dimension
-            src = torch.cat([src, text_memory_resized], dim = 0)    #融合
+            src = torch.cat([src, text_memory_resized], dim = 0)    # fusion
             # For mask, sequence dimension is second
             text_attention_mask = text_attention_mask.transpose(0, 1)
             mask = torch.cat([mask, text_attention_mask], dim = 1)
@@ -1227,7 +1227,7 @@ class RLIP_ParSeDTransformer_v2(nn.Module):
                 text_attention_mask = ~(text_memory.sum(dim = -1) > 0)
                 # text_attention_mask: [max_token_num, batch_num] like [35, 4]
                 
-                # Encoder,注意encoder的修改不改变原来的逻辑
+                # Encoder. Note: changes to the encoder must not alter the original logic
                 if self.fusion_type == "GLIP_attn":
                     # Resizing first if we want to perform VLFuse with 256-dim vectors.
                     # text_memory_resized = self.resizer(text_memory)
@@ -1364,7 +1364,7 @@ class RLIP_ParSeDTransformer_v2(nn.Module):
                     ho_query_embed = ho_query_embed.unsqueeze(0).expand(bs, -1, -1)
                     ho_tgt = ho_tgt.unsqueeze(0).expand(bs, -1, -1)
                 else:
-                    # TODO: 注意这里的split，然后改一下下面的ho_query_embed，不需要这里的expand
+                    # TODO: mind the split here; ho_query_embed below should be adjusted so that this expand is not needed
                     # Preserve the original attention-mask behavior.
                     ho_query_embed, ho_tgt = torch.split(ho_query_embed, c, dim=2)
                     verb_tgt = self.verb_tgt.weight #.unsqueeze(0).expand(bs, -1, -1)
@@ -1749,7 +1749,7 @@ class RLIP_TempTransformer(nn.Module):
                 text_attention_mask = ~(text_memory.sum(dim = -1) > 0)
                 # text_attention_mask: [max_token_num, batch_num] like [35, 4]
                 
-                # Encoder,注意encoder的修改不改变原来的逻辑
+                # Encoder. Note: changes to the encoder must not alter the original logic
                 if self.fusion_type == "GLIP_attn":
                     # Resizing first if we want to perform VLFuse with 256-dim vectors.
                     # text_memory_resized = self.resizer(text_memory)
@@ -1886,7 +1886,7 @@ class RLIP_TempTransformer(nn.Module):
                     ho_query_embed = ho_query_embed.unsqueeze(0).expand(bs, -1, -1)
                     ho_tgt = ho_tgt.unsqueeze(0).expand(bs, -1, -1)
                 else:
-                    # TODO: 注意这里的split，然后改一下下面的ho_query_embed，不需要这里的expand
+                    # TODO: mind the split here; ho_query_embed below should be adjusted so that this expand is not needed
                     # Preserve the original attention-mask behavior.
                     ho_query_embed, ho_tgt = torch.split(ho_query_embed, c, dim=2)
                     verb_tgt = self.verb_tgt.weight #.unsqueeze(0).expand(bs, -1, -1)
@@ -2075,14 +2075,14 @@ class RLIPv2_CrossModelTransformerEncoder(nn.Module):
         super().__init__()
         self.layers = _get_clones(encoder_layer, num_layers)
         self.num_layers = num_layers
-        self.fusion_interval = fusion_interval  #控制融合频率 
-        self.roberta_layers = _get_clones(roberta_layer, num_layers//self.fusion_interval)   # 语言层只在融合发生时运行，用于更新融合后的文本特征；数量=总层数/融合间隔。
+        self.fusion_interval = fusion_interval  # controls how often fusion happens 
+        self.roberta_layers = _get_clones(roberta_layer, num_layers//self.fusion_interval)   # Language layers run only when fusion happens, to update the fused text features; count = num_layers / fusion_interval.
         self.VLFuse_layers = _get_clones(VLFuse_layer, num_layers//self.fusion_interval)
         self.fusion_last_vis = fusion_last_vis
-        assert self.fusion_last_vis     # True，确保最后一层也会经历融合逻辑，保证输出特征是对齐的
+        assert self.fusion_last_vis     # True: the last layer must also go through fusion so that the output features are aligned
         # We have to assert self.fusion_last_vis because DETR uses the last level of vision features by default 
         # rather than multiple levels of features like DDETR.
-        self.lang_aux_loss = lang_aux_loss   # 是否使用语言辅助损失 (Auxiliary Loss)
+        self.lang_aux_loss = lang_aux_loss   # whether to use the language auxiliary loss
         self.norm = norm
         self.return_intermediate = return_intermediate
 
@@ -2113,7 +2113,7 @@ class RLIPv2_CrossModelTransformerEncoder(nn.Module):
                 # VLFuse (We should use inverted 'padding_masks' and 'masks' for the inference of VLFuse_layers.)
                 fuse_input_dict = {"visual": fused_visual_dict_features, 
                                    "lang": fused_language_dict_features}
-                fuse_output_dict = self.VLFuse_layers[fusion_idx](fuse_input_dict)   # 这里进行了双向交互：Visual 查询 Language，Language 查询 Visual。
+                fuse_output_dict = self.VLFuse_layers[fusion_idx](fuse_input_dict)   # Bidirectional interaction: visual queries language, and language queries visual.
                 fused_visual_dict_features = fuse_output_dict["visual"]
                 fused_language_dict_features = fuse_output_dict["lang"]
 
@@ -2123,7 +2123,7 @@ class RLIPv2_CrossModelTransformerEncoder(nn.Module):
                                             attention_mask = fused_language_dict_features['masks'])
                 multi_lay_lang.append(fused_language_dict_features['hidden'])
             
-            #用标准的 Transformer Encoder Layer 对视觉特征，标准encoder layer
+            # Standard Transformer encoder layer applied to the visual features
             output = layer(fused_visual_dict_features['src'].transpose(0,1), src_mask=mask, src_key_padding_mask=src_key_padding_mask, pos=pos)
             if self.norm is not None:
                 intermediate.append(self.norm(output))

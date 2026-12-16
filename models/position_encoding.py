@@ -155,20 +155,21 @@ class PositionEmbeddingSine_Clip(nn.Module):
 
 
 def build_position_encoding(args):
+    position_type = getattr(args, "position_embedding", "sine")
     if args.sample_mode == 'frame':   #image-based
         N_steps = args.hidden_dim // 2
-        if args.position_embedding in ('v2', 'sine'):
+        if position_type in ('v2', 'sine'):
             # TODO find a better way of exposing other arguments
             position_embedding = PositionEmbeddingSine(N_steps, normalize=True)
-        elif args.position_embedding in ('v3', 'learned'):
+        elif position_type in ('v3', 'learned'):
             position_embedding = PositionEmbeddingLearned(N_steps)
         else:
-            raise ValueError(f"not supported {args.position_embedding}")
+            raise ValueError(f"not supported {position_type}")
     
     else:
-        if args.position_embedding in ('v2', 'sine'):
+        if position_type in ('v2', 'sine'):
             # TODO find a better way of exposing other arguments
             position_embedding = PositionEmbeddingSine_Clip(args.hidden_dim, num_frames = args.max_length, normalize=True)
         else:
-            raise ValueError(f"not supported {args.position_embedding}")
+            raise ValueError(f"not supported {position_type}")
     return position_embedding

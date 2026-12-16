@@ -3,10 +3,8 @@
 # Copyright (c) Alibaba Group. All Rights Reserved.
 # Licensed under the Apache License, Version 2.0 [see LICENSE for details]
 # ------------------------------------------------------------------------
-###############################################
-# Some of the codes are copied from https://github.com/huggingface/transformers/blob/v4.21.1/src/transformers/models/roberta/modeling_roberta.py
-###############################################
-"""PyTorch RoBERTa model."""
+
+
 import os
 import warnings
 from dataclasses import dataclass

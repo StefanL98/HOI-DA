@@ -1,7 +1,7 @@
 <h1 align="center">HOI-DA: Persistent Pair Slots for Joint Detection and Anticipation of Video Human-Object Interactions</h1>
 
 <p align="center">
-  <a href="https://github.com/StefanL98">Yuanhao_Luo</a>, <a href="https://github.com/Kratos-Wen">Di Wen</a>, Kunyu Peng, Ruiping Liu,<br>
+  <a href="https://github.com/StefanL98">Yuanhao Luo</a>, <a href="https://github.com/Kratos-Wen">Di Wen</a>, Kunyu Peng, Ruiping Liu,<br>
   Junwei Zheng, Yufan Chen, Jiale Wei, Rainer Stiefelhagen
 </p>
 
@@ -11,17 +11,18 @@
   <a href="#training">Training</a> · <a href="#evaluation">Evaluation</a>
 </p>
 
-This repository contains the official implementation of the paper "HOI-DA: Persistent Pair Slots for Joint Detection and Anticipation of Video Human-Object Interactions" accepted to AAAI2027.
+This repository contains the official implementation of the paper "HOI-DA: Persistent Pair Slots for Joint Detection and Anticipation of Video Human-Object Interactions" accepted to AAAI 2027.
 
 ## Highlights
-
-**HOI-DA** is a unified one-stage model for video human–object interaction detection and anticipation. It maintains persistent pair slots and jointly learns to ground present interactions and predict future interactions. Future annotations provide supervision during training, and inference uses only the observed clip.
+### HOI-DA
+A unified one-stage model for video human–object interaction detection and anticipation. It maintains persistent pair slots and jointly learns to ground present interactions and predict future interactions. Future annotations provide supervision during training, and inference uses only the observed clip.
 
 <p align="center">
   <img src="assets/hoi-da-architecture.png" width="100%" alt="HOI-DA architecture with visual and text encoders, a pair-slot instance decoder, and present and future interaction decoders.">
 </p>
 
-**DETAnt-HOI** is a source-aligned benchmark derived from VidHOI and Action Genome. It links interactions at multiple future horizons to the human–object pairs grounded at the last observed frame.
+### DETAnt-HOI
+A source-aligned benchmark derived from VidHOI and Action Genome. It links interactions at multiple future horizons to the human–object pairs grounded at the last observed frame.
 
 <p align="center">
   <img src="assets/detant-hoi-tracking.png" width="100%" alt="Two VidHOI sequences showing persistent pair tracks through occlusion and camera motion. Red boxes mark the reinstated non-interactive keyframes.">
@@ -95,7 +96,7 @@ The videos of the Action Genome dataset can be downloaded [here](https://ai2-pub
 
 DETAnt-HOI restores intermediate positions in short gaps when the source annotations support the instance correspondence. For **VidHOI**, the additional instance annotations come from VidOR. For **Action Genome**, they come from its released annotations. Restored positions carry interaction targets only if the source explicitly annotates those interactions. Each video stays in its original split, and both components retain their original label spaces.
 
-All frame-level annotations are converted to **HOI-A** format. The video metadata is stored in `meta_data.json`. All annotation files can be downloaded here. Place the downloaded files in `datasets/VidHOI/VidHOI_annotation/` and `datasets/AG/AG_annotation/`, respectively.
+Instead of using the original annotation format of VidHOI and Action Genome, DETAnt-HOI converts all annotations into a unified two-level structure: **frame-level** annotations are converted to **HOI-A** format, see `*_frame_hoia.json`, and all **video-level** metadata are stored in `meta_data.json`. All annotation files can be downloaded here. Place the downloaded files in `datasets/VidHOI/VidHOI_annotation/` and `datasets/AG/AG_annotation/`, respectively.
 
 <!-- Add the full annotation download link once available. -->
 
@@ -109,15 +110,13 @@ datasets/
 |       |-- meta_data.json
 |       |-- obj_categories.json
 |       `-- pred_categories.json
-`-- AG/
+|-- AG/
     |-- images/
     `-- AG_annotation/
         |-- train_frame_hoia.json
-        |-- val_frame_hoia.json
+        |-- test_frame_hoia.json
         `-- meta_data.json
 ```
-
-The [supplemental annotations](annotations/) directory contains supplemental corrected frames and metadata for both datasets. The training loaders expect the full `*_frame_hoia.json` files shown above.
 
 For an example of how to convert annotations to HOI-A, see the [V-COCO converter in RLIPv2](https://github.com/JacobYuan7/RLIPv2/blob/main/convert_vcoco_annotations.py). Run this reference example from the RLIPv2 repository after preparing the [V-COCO files and `prior.pickle`](https://github.com/JacobYuan7/RLIPv2#2-v-coco). Use the preprocessing environment described in the RLIPv2 guide for this example. The DETAnt-HOI annotation files are already converted.
 
@@ -127,36 +126,6 @@ PYTHONPATH=data/v-coco python convert_vcoco_annotations.py \
   --prior_path data/v-coco/prior.pickle \
   --save_path data/v-coco/annotations
 ```
-
-<details>
-<summary>Annotation utilities</summary>
-
-Generate the VidHOI baseline files from `train_frame_annots.json` and `val_frame_annots.json`.
-
-```bash
-python scripts/annotations/build_vidhoi_wo_aug.py \
-  --annotation-root /path/to/VidHOI_annotation \
-  --output-dir /path/to/generated_annotations
-```
-
-Generate the Action Genome baseline files from the original `AG_source` annotation files.
-
-```bash
-python scripts/annotations/build_ag_wo_aug.py \
-  --source-dir /path/to/AG_annotation/AG_source \
-  --output-dir /path/to/generated_annotations
-```
-
-Both scripts produce `train_frame_hoia_wo_aug.json` and `val_frame_hoia_wo_aug.json`. To re-extract the supplemental corrections, pass the complete annotations and paired metadata to the extraction script.
-
-```bash
-python scripts/annotations/extract_corrected_annotations.py \
-  --vidhoi-root /path/to/VidHOI_annotation \
-  --ag-root /path/to/AG_annotation \
-  --output-root /path/to/corrected_annotations
-```
-
-</details>
 
 ## Pre-trained Model
 
@@ -175,16 +144,18 @@ After the preparation, you can start training with the following commands.
 ### VidHOI Components
 
 ```bash
-DATA_ROOT=datasets/VidHOI PRETRAINED=params/detr-r50-e632da11.pth bash ./scripts/train_detant_vidhoi.sh
+DATA_ROOT=datasets/VidHOI PRETRAINED=/path/to/initialization.pth bash ./scripts/train_hoida_vidhoi.sh
 ```
 
 ### Action Genome Components
 
 ```bash
-DATA_ROOT=datasets/AG PRETRAINED=params/detr-r50-e632da11.pth bash ./scripts/train_detant_ag.sh
+DATA_ROOT=datasets/AG PRETRAINED=/path/to/initialization.pth bash ./scripts/train_hoida_ag.sh
 ```
 
-To **resume a training** run, append `--resume /path/to/checkpoint.pth` to the corresponding training command.
+Both launchers default to four processes, batch size four per process, and checkpoint saves every ten epochs. Set `NPROC_PER_NODE` to change the number of processes. For reproducible runs, supply the same initialization checkpoint and dataset annotations used by the reference run.
+
+To **resume a training** run, append `--resume /path/to/checkpoint.pth` to the corresponding training command. The checkpoint must match the model and optimizer configuration of the resumed run.
 
 The trained parameters are provided here.
 
@@ -192,16 +163,18 @@ The trained parameters are provided here.
 
 ## Evaluation
 
+The VidHOI evaluation launcher defaults to one GPU and batch size one with profiling enabled. Set `EVAL_PROFILE=0` to disable the parameter and FLOP profiling pass.
+
 ### VidHOI Components
 
 ```bash
-DATA_ROOT=datasets/VidHOI bash ./scripts/eval_detant.sh /path/to/vidhoi-checkpoint.pth
+DATA_ROOT=datasets/VidHOI bash ./scripts/eval_detant_vidhoi.sh /path/to/vidhoi-checkpoint.pth
 ```
 
 ### Action Genome Components
 
 ```bash
-DATA_ROOT=datasets/AG NPROC_PER_NODE=1 bash ./scripts/train_detant_ag.sh --resume /path/to/ag-checkpoint.pth --eval
+DATA_ROOT=datasets/AG NPROC_PER_NODE=1 bash ./scripts/train_hoida_ag.sh --resume /path/to/ag-checkpoint.pth --eval
 ```
 
 ## Citation

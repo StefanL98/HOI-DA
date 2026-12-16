@@ -34,7 +34,7 @@ class VidHOIEvaluator():
             img_preds = {k: v.to('cpu').numpy() for k, v in img_preds.items()}
             bboxes = [{'bbox': bbox, 'category_id': label} for bbox, label in zip(img_preds['boxes'], img_preds['labels'])]
             '''if duplicate:
-                hoi_scores = np.split(img_preds['verb_scores'], args.max_length, axis=0)   #shape：(pair, num_verbs)
+                hoi_scores = np.split(img_preds['verb_scores'], args.max_length, axis=0)   #shape: (pair, num_verbs)
                 subject_ids = np.split(np.tile(img_preds['sub_ids'], (args.num_verb_classes, 1)).T, args.max_length, axis=0)
                 object_ids = np.split(np.tile(img_preds['obj_ids'], (args.num_verb_classes, 1)).T, args.max_length, axis=0)
                 verb_labels = np.tile(np.arange(args.num_verb_classes), hoi_scores[0].shape[0])  #all verb labels for each pair(extend to pair*num_verbs)
@@ -267,7 +267,7 @@ class VidHOIEvaluator():
         map.update(human_centric_recall)
         return map
 
-    def compute_map(self, save_all_APs=True):
+    def compute_map(self, save_all_APs=False):
         ap = defaultdict(lambda: 0)
         rare_ap = defaultdict(lambda: 0)
         non_rare_ap = defaultdict(lambda: 0)

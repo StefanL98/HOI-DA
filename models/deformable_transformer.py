@@ -1153,14 +1153,14 @@ class DeformableTransformer(nn.Module):
         mask_flatten = []
         lvl_pos_embed_flatten = []
         spatial_shapes = []
-        for lvl, (src, mask, pos_embed) in enumerate(zip(srcs, masks, pos_embeds)):   # 扁平化特征图: [B, C, H, W] -> [B, H*W, C]
+        for lvl, (src, mask, pos_embed) in enumerate(zip(srcs, masks, pos_embeds)):   # Flatten the feature maps: [B, C, H, W] -> [B, H*W, C]
             bs, c, h, w = src.shape
             spatial_shape = (h, w)
             spatial_shapes.append(spatial_shape)
             src = src.flatten(2).transpose(1, 2) # [B, C, H, W] -> [B, H*W, C]
             mask = mask.flatten(1)  # [B, H, W] -> [B, H*W]
             pos_embed = pos_embed.flatten(2).transpose(1, 2)  # [B, C, H, W] -> [B, H*W, C]
-            lvl_pos_embed = pos_embed + self.level_embed[lvl].view(1, 1, -1)   #self.level_embed层级编码，[num_layers, C]
+            lvl_pos_embed = pos_embed + self.level_embed[lvl].view(1, 1, -1)   # self.level_embed: level embedding, [num_layers, C]
             lvl_pos_embed_flatten.append(lvl_pos_embed)
             src_flatten.append(src)
             mask_flatten.append(mask)
@@ -1168,8 +1168,8 @@ class DeformableTransformer(nn.Module):
         mask_flatten = torch.cat(mask_flatten, 1)
         lvl_pos_embed_flatten = torch.cat(lvl_pos_embed_flatten, 1)
         spatial_shapes = torch.as_tensor(spatial_shapes, dtype=torch.long, device=src_flatten.device)
-        level_start_index = torch.cat((spatial_shapes.new_zeros((1, )), spatial_shapes.prod(1).cumsum(0)[:-1]))  # 记录每一层在扁平化序列中的起始索引
-        valid_ratios = torch.stack([self.get_valid_ratio(m) for m in masks], 1)  # # 计算针对 Padding 的有效比率，保证采样点不采到 padding 区域
+        level_start_index = torch.cat((spatial_shapes.new_zeros((1, )), spatial_shapes.prod(1).cumsum(0)[:-1]))  # Start index of each level in the flattened sequence
+        valid_ratios = torch.stack([self.get_valid_ratio(m) for m in masks], 1)  # Valid (non-padding) ratios, so that sampling points do not fall into padded regions
 
         # encoder
         memory = self.encoder(src_flatten, spatial_shapes, level_start_index, valid_ratios, lvl_pos_embed_flatten, mask_flatten)

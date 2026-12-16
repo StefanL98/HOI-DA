@@ -74,25 +74,29 @@ class SmoothedValue(object):
 
     @property
     def median(self):
+        if not self.deque:
+            return 0.0
         d = torch.tensor(list(self.deque))
         return d.median().item()
 
     @property
     def avg(self):
+        if not self.deque:
+            return 0.0
         d = torch.tensor(list(self.deque), dtype=torch.float32)
         return d.mean().item()
 
     @property
     def global_avg(self):
-        return self.total / self.count
+        return self.total / self.count if self.count > 0 else 0.0
 
     @property
     def max(self):
-        return max(self.deque)
+        return max(self.deque) if self.deque else 0.0
 
     @property
     def value(self):
-        return self.deque[-1]
+        return self.deque[-1] if self.deque else 0.0
 
     def __str__(self):
         return self.fmt.format(
@@ -290,21 +294,25 @@ def get_sha():
     cwd = os.path.dirname(os.path.abspath(__file__))
 
     def _run(command):
-        return subprocess.check_output(command, cwd=cwd).decode("ascii").strip()
+        # utf-8 with replace: diff content may contain non-ASCII text, which would break ascii decoding
+        return subprocess.check_output(command, cwd=cwd).decode("utf-8", errors="replace").strip()
 
     sha = "N/A"
-    diff = "clean"
+    status = "N/A"  # not "clean", so a failing git command is not reported as a clean tree
     branch = "N/A"
+    diff = ""
     try:
         sha = _run(["git", "rev-parse", "HEAD"])
-        subprocess.check_output(["git", "diff"], cwd=cwd)
-        diff = _run(["git", "diff-index", "HEAD"])
-        diff = "has uncommited changes" if diff else "clean"
         branch = _run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+        # Against HEAD so both staged and unstaged changes are included
+        diff = _run(["git", "--no-pager", "diff", "--no-color", "--no-ext-diff", "HEAD"])
+        status = "has uncommitted changes" if diff else "clean"
     except Exception:
         pass
-    message = f"sha: {sha}, status: {diff}, branch: {branch}"
-    return message
+    message = f"sha: {sha}, status: {status}, branch: {branch}"  # str
+    if diff:
+        message += f"\n----- git diff HEAD -----\n{diff}\n----- git diff HEAD -----"
+    return message  # str
 
 
 def collate_fn(batch):
@@ -468,12 +476,19 @@ def init_distributed_mode(args):
     print(
         "| distributed init (rank {}): {}".format(args.rank, args.dist_url), flush=True
     )
+    # Rank 0 alone computes mAP after every epoch (engine.evaluate_hoi runs get_metrics
+    # under is_main_process), so the other ranks sit in a collective for that whole time.
+    # The NCCL default of 10 min is not enough on a full val set / contended GPUs and the
+    # watchdog aborts the job. Override via NCCL_PG_TIMEOUT_MIN (minutes).
+    pg_timeout_min = int(os.environ.get("NCCL_PG_TIMEOUT_MIN", 120))
     torch.distributed.init_process_group(
         backend=args.dist_backend,
         init_method=args.dist_url,
         world_size=args.world_size,
         rank=args.rank,
+        timeout=datetime.timedelta(minutes=pg_timeout_min),
     )
+    print(f"| NCCL process group timeout: {pg_timeout_min} min", flush=True)
     torch.distributed.barrier(device_ids=[args.gpu])
     setup_for_distributed(args.rank == 0)
 
@@ -553,71 +568,44 @@ def inverse_sigmoid(x, eps=1e-5):
     return torch.log(x1 / x2)
 
 
-def filter_ckpt_query_embed_ddetr(checkpoint, num_queries=100, num_obj=78, num_verb=50, model_query_weight=None, share_verb_query=False):
+def filter_ckpt_tgt_anchor(checkpoint, args, model_state_dict):
+    # Input: checkpoint: dict whose 'model' is a state_dict; model_state_dict: state_dict of the current model
+    # Returns: the same checkpoint dict, with each query parameter as a Tensor (num_queries, D); D = hidden_dim (4 for refpoint_embed)
     new_ckpt = OrderedDict()
     for k, v in checkpoint["model"].items():
-        if "query_embed" in k:
-            if v.shape[0] >= num_queries:
-                v1 = v[: num_queries//2]
-                mid_queries = v.shape[0] // 2
-                v2 = v[mid_queries : (mid_queries + num_queries//2)]
-                v = torch.cat((v1, v2), dim=0)
-            else:
-                query_idx = torch.cat(
-                    (
-                        torch.arange(len(v)//2),
-                        torch.arange(num_queries//2, (num_queries + len(v))//2),
-                    )
-                )
-                v = torch.index_copy(
-                    model_query_weight, dim=0, index=query_idx, source=v
-                )
-            if "verb_query_embed" in k and share_verb_query:
-                v = v[: num_queries // 2]
-        if 'obj_class_embed' in k:
-            v = torch.cat((v[:num_obj], v[-1:]))
-        if 'verb_class_embed' in k:
-            v = v[:num_verb]
-        new_ckpt[k] = v
-    checkpoint["model"] = new_ckpt
-    return checkpoint
-
-
-def filter_ckpt_tgt_anchor(checkpoint, args, model_query_weight):
-    new_ckpt = OrderedDict()
-    for k, v in checkpoint["model"].items():
-        if k=="query_embed.weight" and v.shape[0]!=args.num_queries:
+        is_query_param = "tgt_embed" in k or "refpoint_embed" in k  # "tgt_embed" also matches verb_tgt_embed
+        if is_query_param and v.shape[0] != args.num_queries:
             if v.shape[0] > args.num_queries:
-                v1 = v[: args.num_queries //2]
-                mid_queries = v.shape[0] // 2
-                v2 = v[mid_queries : (mid_queries + args.num_queries //2)]
-                v = torch.cat((v1, v2), dim=0)
+                # Same as the initial commit: take the first num_queries rows
+                v = v[: args.num_queries]  # Tensor (num_queries, D)
             else:
-                query_idx = torch.cat((torch.arange(len(v)//2),torch.arange(args.num_queries//2, (args.num_queries + len(v))//2)))
-                v = torch.index_copy(model_query_weight, dim=0, index=query_idx, source=v)
-        if "tgt_embed" in k:
-            v = v[:args.num_queries]
-        if "verb_tgt_embed" in k:
-            v = v[:args.num_queries]
-        if "refpoint_embed" in k:
-            v = v[:args.num_queries]
+                # The first half of the queries is subject and the second half is object; each half goes to the start of the
+                # corresponding new half, and the extra rows keep the model's own init
+                half = len(v) // 2
+                query_idx = torch.cat((torch.arange(half), torch.arange(args.num_queries // 2, args.num_queries // 2 + half)))
+                v = torch.index_copy(model_state_dict[k].cpu(), dim=0, index=query_idx, source=v)  # Tensor (num_queries, D)
         new_ckpt[k] = v
     checkpoint["model"] = new_ckpt
     return checkpoint
+
 
 def filter_query_embed(checkpoint, args, model_query_weight):
+    # Input: checkpoint: dict whose 'model' is a state_dict; model_query_weight: CPU Tensor (num_queries, hidden_dim)
+    # Returns: the same checkpoint dict, with query_embed.weight as a Tensor (num_queries, hidden_dim)
     new_ckpt = OrderedDict()
     for k, v in checkpoint["model"].items():
         if k=="query_embed.weight" and v.shape[0]!=args.num_queries:
             if v.shape[0] > args.num_queries:
-                v = v[: args.num_queries]
+                v = v[: args.num_queries]  # Tensor (num_queries, hidden_dim)
             else:
                 v1 = v[: args.num_queries]
                 query_idx = torch.arange(len(v1))
-                v = torch.index_copy(model_query_weight, dim=0, index=query_idx, source=v1)
+                # When the checkpoint has fewer queries, overwrite only the first len(v1) rows and keep the model's own init for the rest
+                v = torch.index_copy(model_query_weight, dim=0, index=query_idx, source=v1)  # Tensor (num_queries, hidden_dim)
         new_ckpt[k] = v
-    checkpoint["model"] = new_ckpt   
+    checkpoint["model"] = new_ckpt
     return checkpoint
+
 
 def pairwise_filter_ckpt_query_embed(checkpoint, args, model_query_weight):
     new_ckpt = OrderedDict()

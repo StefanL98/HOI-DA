@@ -89,6 +89,60 @@ VERB_PHRASES = {
 }
 
 
+VIDHOI_NATURAL_VERB_PROMPTS = {
+    "lean on": "a person is leaning on something",
+    "watch": "a person is watching someone or something",
+    "above": "a person is above someone or something",
+    "next to": "a person is next to someone or something",
+    "behind": "a person is behind someone or something",
+    "away": "a person is moving away from someone or something",
+    "towards": "a person is moving towards someone or something",
+    "in front of": "a person is in front of someone or something",
+    "hit": "a person is hitting someone or something",
+    "hold": "a person is holding something",
+    "wave": "a person is waving",
+    "pat": "a person is patting someone or something",
+    "carry": "a person is carrying something",
+    "point to": "a person is pointing to someone or something",
+    "touch": "a person is touching someone or something",
+    "play(instrument)": "a person is playing a musical instrument",
+    "release": "a person is releasing something",
+    "ride": "a person is riding something",
+    "grab": "a person is grabbing something",
+    "lift": "a person is lifting something",
+    "use": "a person is using something",
+    "press": "a person is pressing something",
+    "inside": "a person is inside something",
+    "caress": "a person is caressing someone or something",
+    "pull": "a person is pulling something",
+    "get on": "a person is getting on something",
+    "cut": "a person is cutting something",
+    "hug": "a person is hugging someone",
+    "bite": "a person is biting something",
+    "open": "a person is opening something",
+    "close": "a person is closing something",
+    "throw": "a person is throwing something",
+    "kick": "a person is kicking something",
+    "drive": "a person is driving something",
+    "get off": "a person is getting off something",
+    "push": "a person is pushing something",
+    "wave hand to": "a person is waving to someone",
+    "feed": "a person is feeding someone or something",
+    "chase": "a person is chasing someone or something",
+    "kiss": "a person is kissing someone",
+    "speak to": "a person is speaking to someone",
+    "beneath": "a person is beneath someone or something",
+    "smell": "a person is smelling something",
+    "clean": "a person is cleaning something",
+    "lick": "a person is licking something",
+    "squeeze": "a person is squeezing something",
+    "shake hand with": "a person is shaking hands with someone",
+    "knock": "a person is knocking on something",
+    "hold hand of": "a person is holding someone's hand",
+    "shout at": "a person is shouting at someone",
+}
+
+
 _IRREGULAR_GERUNDS = {
     "be": "being",
     "die": "dying",
@@ -141,5 +195,17 @@ def render_object_prompts(labels):
     return [render_object_prompt(label) for label in labels]
 
 
-def render_verb_prompts(labels):
-    return [render_verb_prompt(label) for label in labels]
+def render_verb_prompts(labels, *, style="video_segment", natural_prompts=None):
+    if style == "video_segment":
+        return [render_verb_prompt(label) for label in labels]
+
+    normalized_labels = [normalize_text_label(label) for label in labels]
+    if style == "label":
+        return normalized_labels
+    if style == "vidhoi_natural":
+        natural_prompts = natural_prompts or {}
+        missing = [label for label in normalized_labels if label not in natural_prompts]
+        if missing:
+            raise ValueError(f"Missing natural prompts for verb labels: {missing}")
+        return [natural_prompts[label] for label in normalized_labels]
+    raise ValueError(f"Unsupported text verb prompt style: {style}")

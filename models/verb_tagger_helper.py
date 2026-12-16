@@ -123,7 +123,7 @@ def prepare_query(label_embeds, num_queries, targets, training, box_embed_func,
         # 2. Diagonal 
         # for i in range(bs):
         #     for j in range(num_queries):
-        #         attn_mask[i][j][j] = False # 再次核对DN-DETR的代码
+        #         attn_mask[i][j][j] = False # double-check against the DN-DETR code
         #         if j-1>=0:
         #             attn_mask[i][j][j-1] = False
         #         if j+1<num_queries:
